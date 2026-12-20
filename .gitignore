@@ -1,0 +1,8 @@
+*.log
+*state*.json
+*status*.json
+*history*.json
+*bw.json
+*groups.json
+*.bak
+.env

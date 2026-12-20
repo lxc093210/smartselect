@@ -1,0 +1,14 @@
+{
+	"admin/services/smartselect": {
+		"title": "节点智选",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "smartselect/v29"
+		},
+		"depends": {
+			"acl": [ "luci-app-smartselect" ],
+			"uci": { "smartselect": true }
+		}
+	}
+}
