@@ -1,0 +1,1783 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	Version          = "3.0-go"
+	UCIPath          = "/etc/config/smartselect"
+	StatusFile       = "/tmp/smartselect_status.json"
+	GroupsFile       = "/tmp/smartselect_groups.json"
+	LogFile          = "/tmp/smartselect.log"
+	HistTmp          = "/tmp/smartselect_history.json"
+	HistDisk         = "/etc/smartselect_history.json"
+	BWTmp            = "/tmp/smartselect_bw.json"
+	BWDisk           = "/etc/smartselect_bw.json"
+	ResetFlag        = "/tmp/smartselect_reset_learning"
+	EMAAlpha         = 0.25
+	MaxHistWeight    = 0.30
+	FlushEvery       = 10
+	FunnelThreshold  = 10
+	FunnelTopLive    = 10
+	FunnelTopHist    = 4
+	ProbeConcurrency = 8
+
+	DeadWindow       = 900  // 15m
+	DeadMinHosts     = 2
+	DeadMinEvents    = 3
+	CooldownResetSec = 7200 // 2h
+	CooldownDedupSec = 600  // 10m
+	ManualHoldSec    = 1200 // 20m
+	SwitchHoldSec    = 360  // 6m
+	BWDecaySec       = 43200
+	BWMinMbps        = 10.0
+	BWLogInterval    = 600
+	SiteBaselineMax  = 500
+)
+
+var cooldownTiers = []int64{600, 1800, 3600}
+
+var groupTypes = map[string]bool{
+	"Selector": true, "URLTest": true, "Fallback": true,
+	"LoadBalance": true, "Relay": true, "Smart": true,
+}
+
+var twoLevelTLDs = map[string]bool{
+	"co.uk": true, "org.uk": true, "com.cn": true, "net.cn": true,
+	"com.hk": true, "com.tw": true, "co.jp": true, "com.sg": true,
+	"com.au": true, "co.kr": true,
+}
+
+type Config struct {
+	Enabled         bool
+	LearningEnabled bool
+	APIURL          string
+	APISecret       string
+	TestURL         string
+	Interval        int
+	Probes          int
+	TimeoutMS       int
+	SwitchMargin    float64
+	ConfirmRounds   int
+	Groups          []string
+}
+
+type HistRec struct {
+	EMA     float64 `json:"ema"`
+	Samples int     `json:"samples"`
+	TS      int64   `json:"ts"`
+}
+
+type BWRec struct {
+	Mbps float64 `json:"mbps"`
+	TS   int64   `json:"ts"`
+}
+
+type BWStore struct {
+	Nodes map[string]*BWRec `json:"nodes"`
+}
+
+type NodeStat struct {
+	Name        string   `json:"name"`
+	Loss        int      `json:"loss"`
+	Avg         int      `json:"avg"`
+	Jitter      int      `json:"jitter"`
+	LiveScore   float64  `json:"live_score"`
+	HistScore   float64  `json:"hist_score"`
+	HistSamples int      `json:"hist_samples"`
+	Score       float64  `json:"score"`
+	OK          int      `json:"ok"`
+	Total       int      `json:"total"`
+	APIError    bool     `json:"api_error,omitempty"`
+	Cooldown    string   `json:"cooldown,omitempty"`
+	BWMbps      *float64 `json:"bw_mbps,omitempty"`
+	BWBonus     *float64 `json:"bw_bonus,omitempty"`
+}
+
+type GroupStat struct {
+	Name        string     `json:"name"`
+	Error       string     `json:"error,omitempty"`
+	Now         string     `json:"now"`
+	NowLoss     *int       `json:"now_loss,omitempty"`
+	NowAvg      *int       `json:"now_avg,omitempty"`
+	NowScore    *float64   `json:"now_score,omitempty"`
+	Best        string     `json:"best,omitempty"`
+	Action      string     `json:"action,omitempty"`
+	FunnelMode  bool       `json:"funnel_mode"`
+	TotalNodes  int        `json:"total_nodes"`
+	AliveNodes  int        `json:"alive_nodes"`
+	ProbedNodes int        `json:"probed_nodes"`
+	Nodes       []NodeStat `json:"nodes"`
+}
+
+type StatusOutput struct {
+	Version         string       `json:"version"`
+	Running         bool         `json:"running"`
+	LearningEnabled bool         `json:"learning_enabled"`
+	HourSlot        string       `json:"hour_slot,omitempty"`
+	UpdatedAt       string       `json:"updated_at"`
+	Interval        int          `json:"interval,omitempty"`
+	Probes          int          `json:"probes,omitempty"`
+	Groups          []*GroupStat `json:"groups"`
+}
+
+type DiscoveredGroup struct {
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Count     int    `json:"count"`
+	LeafCount int    `json:"leaf_count"`
+	Now       string `json:"now"`
+}
+
+type GroupsOutput struct {
+	UpdatedAt string            `json:"updated_at"`
+	Groups    []DiscoveredGroup `json:"groups"`
+}
+
+type deadEvent struct {
+	TS   int64
+	Site string
+}
+
+type strikeRec struct {
+	Count  int
+	LastTS int64
+}
+
+type baselineRec struct {
+	Best    int64
+	Samples int
+	LastTS  int64
+}
+
+type connTrackRec struct {
+	Node          string
+	Host          string
+	FirstSeen     int64
+	LastSeen      int64
+	LastDL        int64
+	LastUL        int64
+	SeenCount     int
+	First1MBAt    int64
+	DeadReported  bool
+	ActiveDLStart int64
+	ActiveDLBytes int64
+}
+
+type pendingRec struct {
+	Candidate string
+	Count     int
+}
+
+type Engine struct {
+	httpClient *http.Client
+
+	mu              sync.Mutex
+	cfg             Config
+	history         map[string]map[string]*HistRec
+	bwData          BWStore
+	bwDirty         bool
+	bwLastLog       map[string]int64
+	bwHighStreak    map[string]int
+	cooldownUntil   map[string]int64
+	cooldownNote    map[string]string
+	cooldownStrikes map[string]*strikeRec
+	cooldownDedup   map[string]int64
+	siteSlowNodes   map[string]map[string]int64
+	deadEvents      map[string][]deadEvent
+	connTrack       map[string]*connTrackRec
+	siteBaseline    map[string]*baselineRec
+	lastStats       map[string]*GroupStat
+	pendingSwitch   map[string]*pendingRec
+	lastKnownNow    map[string]string
+	manualHoldUntil map[string]int64
+	switchHoldUntil map[string]int64
+	nodeErrTimes    map[string][]int64
+	lastFastTrig    map[string]int64
+	logLines        []string
+	roundCounter    int
+
+	fastTrigger chan string
+}
+
+func newEngine() *Engine {
+	tr := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   4 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
+	e := &Engine{
+		httpClient:      &http.Client{Transport: tr},
+		history:         make(map[string]map[string]*HistRec),
+		bwData:          BWStore{Nodes: make(map[string]*BWRec)},
+		bwLastLog:       make(map[string]int64),
+		bwHighStreak:    make(map[string]int),
+		cooldownUntil:   make(map[string]int64),
+		cooldownNote:    make(map[string]string),
+		cooldownStrikes: make(map[string]*strikeRec),
+		cooldownDedup:   make(map[string]int64),
+		siteSlowNodes:   make(map[string]map[string]int64),
+		deadEvents:      make(map[string][]deadEvent),
+		connTrack:       make(map[string]*connTrackRec),
+		siteBaseline:    make(map[string]*baselineRec),
+		lastStats:       make(map[string]*GroupStat),
+		pendingSwitch:   make(map[string]*pendingRec),
+		lastKnownNow:    make(map[string]string),
+		manualHoldUntil: make(map[string]int64),
+		switchHoldUntil: make(map[string]int64),
+		nodeErrTimes:    make(map[string][]int64),
+		lastFastTrig:    make(map[string]int64),
+		fastTrigger:     make(chan string, 16),
+	}
+	e.loadLogs()
+	e.loadHistory()
+	e.loadBW()
+	return e
+}
+
+func round1(v float64) float64 {
+	return math.Floor(v*10+0.5) / 10
+}
+
+func normalizeSite(host string) string {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return ""
+	}
+	if strings.Contains(h, ":") || net.ParseIP(h) != nil {
+		return h
+	}
+	parts := strings.Split(h, ".")
+	n := len(parts)
+	if n <= 2 {
+		return h
+	}
+	last2 := parts[n-2] + "." + parts[n-1]
+	if twoLevelTLDs[last2] && n >= 3 {
+		return parts[n-3] + "." + last2
+	}
+	return last2
+}
+
+func writeJSONAtomic(path string, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0644); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+func (e *Engine) loadLogs() {
+	b, err := os.ReadFile(LogFile)
+	if err != nil {
+		return
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l != "" {
+			e.logLines = append(e.logLines, l)
+		}
+	}
+	if len(e.logLines) > 100 {
+		e.logLines = e.logLines[len(e.logLines)-100:]
+	}
+}
+
+func (e *Engine) logMsg(msg string) {
+	line := time.Now().Format("2006-01-02 15:04:05 ") + msg
+	e.mu.Lock()
+	e.logLines = append(e.logLines, line)
+	if len(e.logLines) > 100 {
+		e.logLines = e.logLines[len(e.logLines)-100:]
+	}
+	out := strings.Join(e.logLines, "\n") + "\n"
+	e.mu.Unlock()
+	_ = os.WriteFile(LogFile, []byte(out), 0644)
+}
+
+func (e *Engine) loadHistory() {
+	for _, p := range []string{HistTmp, HistDisk} {
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		var h map[string]map[string]*HistRec
+		if json.Unmarshal(b, &h) == nil && h != nil {
+			e.history = h
+			return
+		}
+	}
+}
+
+func (e *Engine) loadBW() {
+	for _, p := range []string{BWTmp, BWDisk} {
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		var store BWStore
+		if json.Unmarshal(b, &store) == nil && store.Nodes != nil {
+			e.bwData = store
+			return
+		}
+	}
+}
+
+func unquoteUCI(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func loadUCIConfig() Config {
+	cfg := Config{
+		Enabled:         false,
+		LearningEnabled: true,
+		APIURL:          "http://192.168.1.4:9090",
+		TestURL:         "https://cp.cloudflare.com/generate_204",
+		Interval:        120,
+		Probes:          4,
+		TimeoutMS:       3500,
+		SwitchMargin:    8,
+		ConfirmRounds:   2,
+	}
+	f, err := os.Open(UCIPath)
+	if err != nil {
+		return cfg
+	}
+	defer f.Close()
+
+	inGlobal := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "config ") {
+			fields := strings.Fields(line)
+			inGlobal = (len(fields) >= 3 && unquoteUCI(fields[2]) == "global")
+			continue
+		}
+		if !inGlobal {
+			continue
+		}
+		var kind, key, val string
+		if strings.HasPrefix(line, "option ") {
+			kind = "option"
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "option "))
+			sp := strings.IndexAny(rest, " \t")
+			if sp <= 0 {
+				continue
+			}
+			key = strings.TrimSpace(rest[:sp])
+			val = unquoteUCI(rest[sp:])
+		} else if strings.HasPrefix(line, "list ") {
+			kind = "list"
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "list "))
+			sp := strings.IndexAny(rest, " \t")
+			if sp <= 0 {
+				continue
+			}
+			key = strings.TrimSpace(rest[:sp])
+			val = unquoteUCI(rest[sp:])
+		} else {
+			continue
+		}
+
+		if kind == "list" && key == "groups" {
+			if val != "" {
+				cfg.Groups = append(cfg.Groups, val)
+			}
+			continue
+		}
+		switch key {
+		case "enabled":
+			cfg.Enabled = (val == "1")
+		case "learning_enabled":
+			cfg.LearningEnabled = (val == "1")
+		case "api_url":
+			if val != "" {
+				cfg.APIURL = strings.TrimRight(val, "/")
+			}
+		case "api_secret":
+			cfg.APISecret = val
+		case "test_url":
+			if val != "" {
+				cfg.TestURL = val
+			}
+		case "interval":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.Interval = n
+			}
+		case "probes":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.Probes = n
+			}
+		case "timeout":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.TimeoutMS = n
+			}
+		case "switch_margin":
+			if n, err := strconv.ParseFloat(val, 64); err == nil {
+				cfg.SwitchMargin = n
+			}
+		case "confirm_rounds":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.ConfirmRounds = n
+			}
+		case "groups":
+			if len(cfg.Groups) == 0 && val != "" {
+				cfg.Groups = append(cfg.Groups, strings.Fields(val)...)
+			}
+		}
+	}
+
+	if cfg.Interval < 15 {
+		cfg.Interval = 15
+	}
+	if cfg.Probes < 2 {
+		cfg.Probes = 2
+	}
+	if cfg.Probes > 8 {
+		cfg.Probes = 8
+	}
+	if cfg.TimeoutMS < 1000 {
+		cfg.TimeoutMS = 1000
+	}
+	if cfg.ConfirmRounds < 1 {
+		cfg.ConfirmRounds = 1
+	}
+	return cfg
+}
+
+func (e *Engine) httpGetJSON(ctx context.Context, rawURL, secret string, timeout time.Duration, dst any) (int, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if dst != nil && len(body) > 0 {
+		if err := json.Unmarshal(body, dst); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+func (e *Engine) httpPutJSONRetry(ctx context.Context, rawURL, secret string, payload any) int {
+	b, _ := json.Marshal(payload)
+	code := 0
+	for attempt := 0; attempt < 2; attempt++ {
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, err := http.NewRequestWithContext(cctx, http.MethodPut, rawURL, bytes.NewReader(b))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			if secret != "" {
+				req.Header.Set("Authorization", "Bearer "+secret)
+			}
+			resp, derr := e.httpClient.Do(req)
+			if derr == nil {
+				code = resp.StatusCode
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}
+		cancel()
+		if code == 204 || code == 200 {
+			return code
+		}
+		if attempt == 0 {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return code
+}
+
+type proxyInfo struct {
+	Type string   `json:"type"`
+	Now  string   `json:"now"`
+	All  []string `json:"all"`
+}
+
+func (e *Engine) discoverSelectorGroups(ctx context.Context, cfg Config) map[string]proxyInfo {
+	var resp struct {
+		Proxies map[string]proxyInfo `json:"proxies"`
+	}
+	if _, err := e.httpGetJSON(ctx, cfg.APIURL+"/proxies", cfg.APISecret, 6*time.Second, &resp); err != nil || resp.Proxies == nil {
+		return nil
+	}
+	var list []DiscoveredGroup
+	for name, info := range resp.Proxies {
+		if info.Type == "Selector" && name != "GLOBAL" {
+			leafCnt, groupCnt := 0, 0
+			for _, m := range info.All {
+				if m != "DIRECT" && m != "REJECT" {
+					if mi, ok := resp.Proxies[m]; ok && groupTypes[mi.Type] {
+						groupCnt++
+					} else {
+						leafCnt++
+					}
+				}
+			}
+			if leafCnt > 0 && groupCnt == 0 {
+				list = append(list, DiscoveredGroup{
+					Name:      name,
+					Kind:      "node_group",
+					Count:     len(info.All),
+					LeafCount: leafCnt,
+					Now:       info.Now,
+				})
+			}
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	writeJSONAtomic(GroupsFile, GroupsOutput{
+		UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		Groups:    list,
+	})
+	return resp.Proxies
+}
+
+func (e *Engine) buildProviderMap(ctx context.Context, cfg Config) map[string]string {
+	m := make(map[string]string)
+	var resp struct {
+		Providers map[string]struct {
+			VehicleType string `json:"vehicleType"`
+			Proxies     []struct {
+				Name string `json:"name"`
+			} `json:"proxies"`
+		} `json:"providers"`
+	}
+	if _, err := e.httpGetJSON(ctx, cfg.APIURL+"/providers/proxies", cfg.APISecret, 6*time.Second, &resp); err != nil {
+		return m
+	}
+	for pName, prov := range resp.Providers {
+		if prov.VehicleType != "Compatible" {
+			for _, n := range prov.Proxies {
+				if n.Name != "" {
+					m[n.Name] = pName
+				}
+			}
+		}
+	}
+	return m
+}
+
+func getSecondaryTestURL(cfg Config) string {
+	if strings.Contains(strings.ToLower(cfg.TestURL), "gstatic") {
+		return "https://cp.cloudflare.com/generate_204"
+	}
+	return "https://www.gstatic.com/generate_204"
+}
+
+func buildProbeEndpoint(cfg Config, nodeName string, provMap map[string]string, testURL string) string {
+	encNode := url.PathEscape(nodeName)
+	encURL := url.QueryEscape(testURL)
+	if prov, ok := provMap[nodeName]; ok && prov != "" {
+		return fmt.Sprintf("%s/providers/proxies/%s/%s/healthcheck?timeout=%d&url=%s",
+			cfg.APIURL, url.PathEscape(prov), encNode, cfg.TimeoutMS, encURL)
+	}
+	return fmt.Sprintf("%s/proxies/%s/delay?timeout=%d&url=%s",
+		cfg.APIURL, encNode, cfg.TimeoutMS, encURL)
+}
+
+func calcSeriesJitter(arr []int) int {
+	n := len(arr)
+	if n < 2 {
+		return 0
+	}
+	minV, maxV := arr[0], arr[0]
+	for _, v := range arr[1:] {
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	if n >= 3 && arr[0] == maxV {
+		restMax := arr[1]
+		for _, v := range arr[1:] {
+			if v > restMax {
+				restMax = v
+			}
+		}
+		return restMax - minV
+	}
+	return maxV - minV
+}
+
+func (e *Engine) updateAndBlendLocked(nodeName string, liveScore float64, hourKey string, learningEnabled bool) (float64, float64, int) {
+	slot, ok := e.history[hourKey]
+	if !ok {
+		slot = make(map[string]*HistRec)
+		e.history[hourKey] = slot
+	}
+	now := time.Now().Unix()
+	rec := slot[nodeName]
+	var newEMA float64
+	var newSamples int
+	if rec == nil {
+		newEMA = liveScore
+		newSamples = 1
+	} else {
+		prevEMA := rec.EMA
+		prevSamples := rec.Samples
+		if rec.TS > 0 && (now-rec.TS) > 86400 {
+			prevSamples = prevSamples / 2
+			prevEMA = prevEMA + (liveScore-prevEMA)*0.5
+		}
+		newEMA = prevEMA*(1.0-EMAAlpha) + liveScore*EMAAlpha
+		newSamples = prevSamples + 1
+		if newSamples > 9999 {
+			newSamples = 9999
+		}
+	}
+	newEMA = round1(newEMA)
+	slot[nodeName] = &HistRec{EMA: newEMA, Samples: newSamples, TS: now}
+	if !learningEnabled {
+		return liveScore, newEMA, newSamples
+	}
+	w := math.Min(float64(newSamples)*0.10, MaxHistWeight)
+	final := round1(liveScore*(1.0-w) + newEMA*w)
+	return final, newEMA, newSamples
+}
+
+func (e *Engine) cooldownPenaltyLocked(node string) (float64, string) {
+	if until, ok := e.cooldownUntil[node]; ok && time.Now().Unix() < until {
+		note := e.cooldownNote[node]
+		if note == "" {
+			note = "冷却中"
+		}
+		return 10.0, note
+	}
+	return 0, ""
+}
+
+func (e *Engine) bwBonusLocked(node string) (float64, *float64) {
+	rec, ok := e.bwData.Nodes[node]
+	if !ok || rec == nil || rec.Mbps <= 0 {
+		return 0, nil
+	}
+	mbps := rec.Mbps
+	age := time.Now().Unix() - rec.TS
+	if age >= BWDecaySec {
+		return 0, &mbps
+	}
+	var base float64
+	if mbps >= 80 {
+		base = 2
+	} else if mbps >= 40 {
+		base = 1
+	}
+	return round1(base * (1.0 - float64(age)/float64(BWDecaySec))), &mbps
+}
+
+func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey string, provMap map[string]string) NodeStat {
+	ep1 := buildProbeEndpoint(cfg, nodeName, provMap, cfg.TestURL)
+	ep2 := buildProbeEndpoint(cfg, nodeName, provMap, getSecondaryTestURL(cfg))
+	reqTimeout := time.Duration(cfg.TimeoutMS)*time.Millisecond + 2*time.Second
+
+	var delays []int
+	var bySrc [2][]int
+	failStreak, apiErrCnt, timeoutCnt := 0, 0, 0
+
+	for i := 0; i < cfg.Probes; i++ {
+		srcIdx := i % 2
+		ep := ep1
+		if srcIdx == 1 {
+			ep = ep2
+		}
+		var res struct {
+			Delay int `json:"delay"`
+		}
+		code, err := e.httpGetJSON(ctx, ep, cfg.APISecret, reqTimeout, &res)
+		if err == nil && res.Delay > 0 {
+			delays = append(delays, res.Delay)
+			bySrc[srcIdx] = append(bySrc[srcIdx], res.Delay)
+			failStreak = 0
+		} else if code == 504 || code == 408 {
+			timeoutCnt++
+			failStreak++
+			if len(delays) == 0 && failStreak >= 2 {
+				break
+			}
+		} else {
+			apiErrCnt++
+			if apiErrCnt >= 2 && len(delays) == 0 {
+				break
+			}
+		}
+		if i < cfg.Probes-1 {
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(120 * time.Millisecond):
+			}
+		}
+	}
+
+	okCnt := len(delays)
+	validCnt := okCnt + timeoutCnt
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if validCnt == 0 {
+		var hScore float64
+		var hSamples int
+		if slot, ok := e.history[hourKey]; ok {
+			if rec, ok2 := slot[nodeName]; ok2 {
+				hScore = rec.EMA
+				hSamples = rec.Samples
+			}
+		}
+		return NodeStat{
+			Name: nodeName, Loss: 100, HistScore: hScore, HistSamples: hSamples,
+			Total: cfg.Probes, APIError: true,
+		}
+	}
+
+	lossPct := int(math.Floor(float64(validCnt-okCnt)*100.0/float64(validCnt) + 0.5))
+	avg, jitter := 0, 0
+	liveScore := 0.0
+	if okCnt > 0 {
+		sum := 0
+		for _, d := range delays {
+			sum += d
+		}
+		avg = int(math.Floor(float64(sum)/float64(okCnt) + 0.5))
+		if len(bySrc[0]) >= 2 || len(bySrc[1]) >= 2 {
+			j1 := calcSeriesJitter(bySrc[0])
+			j2 := calcSeriesJitter(bySrc[1])
+			if j1 > j2 {
+				jitter = j1
+			} else {
+				jitter = j2
+			}
+		} else {
+			jitter = calcSeriesJitter(delays)
+		}
+		var delayPen float64
+		if avg <= 120 {
+			delayPen = float64(avg) / 12.0
+		} else {
+			delayPen = 10.0 + float64(avg-120)/6.0
+		}
+		jitterPen := math.Min(float64(jitter)/15.0, 20.0)
+		liveScore = 100.0 - float64(lossPct)*0.85 - delayPen - jitterPen
+		if liveScore < 0 {
+			liveScore = 0
+		}
+		liveScore = round1(liveScore)
+	}
+
+	finalScore, histEMA, histSamples := e.updateAndBlendLocked(nodeName, liveScore, hourKey, cfg.LearningEnabled)
+	if okCnt == 0 {
+		finalScore = 0
+	}
+	cdPen, cdNote := e.cooldownPenaltyLocked(nodeName)
+	bwAdd, bwMbps := e.bwBonusLocked(nodeName)
+	if cdPen > 0 {
+		bwAdd = 0
+	}
+	if okCnt > 0 {
+		finalScore = round1(math.Max(0, finalScore-cdPen+bwAdd))
+	}
+
+	var bwBonusPtr *float64
+	if bwAdd > 0 {
+		v := bwAdd
+		bwBonusPtr = &v
+	}
+
+	return NodeStat{
+		Name: nodeName, Loss: lossPct, Avg: avg, Jitter: jitter,
+		LiveScore: liveScore, HistScore: histEMA, HistSamples: histSamples,
+		Score: finalScore, OK: okCnt, Total: cfg.Probes,
+		Cooldown: cdNote, BWMbps: bwMbps, BWBonus: bwBonusPtr,
+	}
+}
+
+func (e *Engine) probeNodesConcurrent(ctx context.Context, cfg Config, nodes []string, hourKey string, provMap map[string]string) []NodeStat {
+	results := make([]NodeStat, len(nodes))
+	if len(nodes) == 0 {
+		return results
+	}
+	sem := make(chan struct{}, ProbeConcurrency)
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, node string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx] = e.probeNode(ctx, cfg, node, hourKey, provMap)
+		}(i, n)
+	}
+	wg.Wait()
+	return results
+}
+
+func (e *Engine) selectFunnelCandidates(ctx context.Context, cfg Config, groupName string, validNodes []string, current, hourKey string) ([]string, int) {
+	validSet := make(map[string]bool, len(validNodes))
+	for _, n := range validNodes {
+		validSet[n] = true
+	}
+
+	screenTimeout := cfg.TimeoutMS
+	if screenTimeout > 2500 {
+		screenTimeout = 2500
+	}
+	screenURL := fmt.Sprintf("%s/group/%s/delay?timeout=%d&url=%s",
+		cfg.APIURL, url.PathEscape(groupName), screenTimeout, url.QueryEscape(cfg.TestURL))
+
+	var res map[string]int
+	_, _ = e.httpGetJSON(ctx, screenURL, cfg.APISecret, time.Duration(screenTimeout)*time.Millisecond+5*time.Second, &res)
+
+	type livePair struct {
+		name  string
+		delay int
+	}
+	var liveRanked []livePair
+	aliveCnt := 0
+	for n, d := range res {
+		if validSet[n] && d > 0 {
+			aliveCnt++
+			liveRanked = append(liveRanked, livePair{n, d})
+		}
+	}
+	sort.Slice(liveRanked, func(i, j int) bool { return liveRanked[i].delay < liveRanked[j].delay })
+
+	var chosen []string
+	seen := make(map[string]bool)
+	addCand := func(n string) {
+		if n != "" && validSet[n] && !seen[n] {
+			seen[n] = true
+			chosen = append(chosen, n)
+		}
+	}
+
+	addCand(current)
+	for i := 0; i < len(liveRanked) && i < FunnelTopLive; i++ {
+		addCand(liveRanked[i].name)
+	}
+
+	if cfg.LearningEnabled {
+		type histPair struct {
+			name string
+			ema  float64
+		}
+		var histRanked []histPair
+		e.mu.Lock()
+		if slot, ok := e.history[hourKey]; ok {
+			for _, n := range validNodes {
+				if rec, ok2 := slot[n]; ok2 && rec.EMA > 0 {
+					histRanked = append(histRanked, histPair{n, rec.EMA})
+				}
+			}
+		}
+		roundCnt := e.roundCounter
+		e.mu.Unlock()
+
+		sort.Slice(histRanked, func(i, j int) bool { return histRanked[i].ema > histRanked[j].ema })
+		for i := 0; i < len(histRanked) && i < FunnelTopHist; i++ {
+			addCand(histRanked[i].name)
+		}
+
+		// 轮换探索 2 个节点
+		if len(validNodes) > 0 {
+			offset := (roundCnt * 2) % len(validNodes)
+			added := 0
+			for i := 0; i < len(validNodes) && added < 2; i++ {
+				cand := validNodes[(offset+i)%len(validNodes)]
+				if !seen[cand] {
+					addCand(cand)
+					added++
+				}
+			}
+		}
+	}
+
+	if len(chosen) == 0 {
+		for i := 0; i < len(validNodes) && i < FunnelTopLive; i++ {
+			addCand(validNodes[i])
+		}
+	}
+	return chosen, aliveCnt
+}
+
+func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourKey string, allProxies map[string]proxyInfo, provMap map[string]string) *GroupStat {
+	ginfo, ok := allProxies[groupName]
+	if !ok {
+		if _, err := e.httpGetJSON(ctx, cfg.APIURL+"/proxies/"+url.PathEscape(groupName), cfg.APISecret, 5*time.Second, &ginfo); err != nil || len(ginfo.All) == 0 {
+			return &GroupStat{
+				Name:  groupName,
+				Error: "无法读取分组（请确认 OpenClash 已启动且分组名存在）",
+				Nodes: []NodeStat{},
+			}
+		}
+	}
+
+	current := ginfo.Now
+	nowTS := time.Now().Unix()
+
+	e.mu.Lock()
+	if prev, has := e.lastKnownNow[groupName]; has && prev != "" && current != "" && current != prev {
+		e.manualHoldUntil[groupName] = nowTS + ManualHoldSec
+		delete(e.pendingSwitch, groupName)
+		e.mu.Unlock()
+		e.logMsg(fmt.Sprintf("[%s] 检测到手动切换至 %s，开启 20 分钟手动保护（非严重丢包不切走）", groupName, current))
+	} else {
+		e.mu.Unlock()
+	}
+
+	var validNodes []string
+	for _, n := range ginfo.All {
+		if n != "DIRECT" && n != "REJECT" {
+			validNodes = append(validNodes, n)
+		}
+	}
+
+	probeList := validNodes
+	funnelMode := false
+	aliveNodes := len(validNodes)
+	if len(validNodes) > FunnelThreshold {
+		funnelMode = true
+		probeList, aliveNodes = e.selectFunnelCandidates(ctx, cfg, groupName, validNodes, current, hourKey)
+	}
+
+	results := e.probeNodesConcurrent(ctx, cfg, probeList, hourKey, provMap)
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score != results[j].Score {
+			return results[i].Score > results[j].Score
+		}
+		return results[i].Avg < results[j].Avg
+	})
+
+	var curStat *NodeStat
+	var bestStat *NodeStat
+	allAPIError := len(results) > 0
+	for i := range results {
+		st := &results[i]
+		if !st.APIError {
+			allAPIError = false
+		}
+		if st.Name == current {
+			curStat = st
+		}
+		if bestStat == nil || st.Score > bestStat.Score {
+			bestStat = st
+		}
+	}
+
+	action := "保持当前"
+	e.mu.Lock()
+	if allAPIError {
+		action = "接口异常，本轮跳过（不写历史分）"
+		delete(e.pendingSwitch, groupName)
+	} else if bestStat != nil && bestStat.Score > 0 && bestStat.Name != current {
+		curLoss := 100
+		curScore := 0.0
+		if curStat != nil {
+			curLoss = curStat.Loss
+			curScore = curStat.Score
+		}
+		urgent := curLoss >= 50 && bestStat.Loss < curLoss
+		better := (bestStat.Score - curScore) >= cfg.SwitchMargin
+
+		if urgent || better {
+			mUntil := e.manualHoldUntil[groupName]
+			sUntil := e.switchHoldUntil[groupName]
+			if !urgent && mUntil > nowTS {
+				delete(e.pendingSwitch, groupName)
+				rem := int(math.Ceil(float64(mUntil-nowTS) / 60.0))
+				if rem < 1 {
+					rem = 1
+				}
+				action = fmt.Sprintf("手动保护中（剩 %d 分钟）", rem)
+			} else if !urgent && sUntil > nowTS {
+				delete(e.pendingSwitch, groupName)
+				rem := int(math.Ceil(float64(sUntil-nowTS) / 60.0))
+				if rem < 1 {
+					rem = 1
+				}
+				action = fmt.Sprintf("切后保护中（剩 %d 分钟）", rem)
+			} else {
+				p := e.pendingSwitch[groupName]
+				if p != nil && p.Candidate == bestStat.Name {
+					p.Count++
+				} else {
+					p = &pendingRec{Candidate: bestStat.Name, Count: 1}
+					e.pendingSwitch[groupName] = p
+				}
+				if urgent || p.Count >= cfg.ConfirmRounds {
+					oldNode := current
+					cnt := p.Count
+					e.mu.Unlock()
+					code := e.httpPutJSONRetry(ctx, cfg.APIURL+"/proxies/"+url.PathEscape(groupName), cfg.APISecret, map[string]string{"name": bestStat.Name})
+					e.mu.Lock()
+					if code == 204 || code == 200 {
+						var reason string
+						if urgent {
+							reason = fmt.Sprintf("当前严重丢包 %d%% -> 秒切", curLoss)
+						} else {
+							reason = fmt.Sprintf("连续 %d 轮综合分领先 %.1f 分", cnt, bestStat.Score-curScore)
+						}
+						e.mu.Unlock()
+						e.logMsg(fmt.Sprintf("[%s] %s -> %s (%s | 实时%.1f 历史%.1f 综合%.1f)",
+							groupName, oldNode, bestStat.Name, reason, bestStat.LiveScore, bestStat.HistScore, bestStat.Score))
+						e.mu.Lock()
+						current = bestStat.Name
+						curStat = bestStat
+						action = "已热切换至 " + bestStat.Name
+						delete(e.pendingSwitch, groupName)
+						delete(e.manualHoldUntil, groupName)
+						e.switchHoldUntil[groupName] = nowTS + SwitchHoldSec
+					} else {
+						e.mu.Unlock()
+						e.logMsg(fmt.Sprintf("[%s] 切换失败 HTTP %d（可能 OpenClash 正在重载）", groupName, code))
+						e.mu.Lock()
+						action = fmt.Sprintf("切换失败 (HTTP %d)", code)
+					}
+				} else {
+					action = fmt.Sprintf("观察中 (%d/%d): 候选 %s", p.Count, cfg.ConfirmRounds, bestStat.Name)
+				}
+			}
+		} else {
+			delete(e.pendingSwitch, groupName)
+		}
+	} else {
+		delete(e.pendingSwitch, groupName)
+	}
+	e.lastKnownNow[groupName] = current
+	e.mu.Unlock()
+
+	gs := &GroupStat{
+		Name:        groupName,
+		Now:         current,
+		Action:      action,
+		FunnelMode:  funnelMode,
+		TotalNodes:  len(validNodes),
+		AliveNodes:  aliveNodes,
+		ProbedNodes: len(probeList),
+		Nodes:       results,
+	}
+	if curStat != nil {
+		l, a, s := curStat.Loss, curStat.Avg, curStat.Score
+		gs.NowLoss, gs.NowAvg, gs.NowScore = &l, &a, &s
+	}
+	if bestStat != nil {
+		gs.Best = bestStat.Name
+	}
+	return gs
+}
+
+func (e *Engine) applyCooldownLocked(node, site, reason string) string {
+	now := time.Now().Unix()
+	key := node + "\x01" + site
+	if ts, ok := e.cooldownDedup[key]; ok && (now-ts) < CooldownDedupSec {
+		return ""
+	}
+	if slow, ok := e.siteSlowNodes[site]; ok {
+		for n, t := range slow {
+			if n != node && (now-t) < 1800 {
+				return fmt.Sprintf("[闭环] %s 在 %s 异常，但同站其他节点也异常，免除扣分", node, site)
+			}
+		}
+	}
+	cnt := 1
+	if st, ok := e.cooldownStrikes[node]; ok && (now-st.LastTS) < CooldownResetSec {
+		cnt = st.Count + 1
+		if cnt > len(cooldownTiers) {
+			cnt = len(cooldownTiers)
+		}
+	}
+	e.cooldownStrikes[node] = &strikeRec{Count: cnt, LastTS: now}
+	dur := cooldownTiers[cnt-1]
+	mins := dur / 60
+
+	e.cooldownDedup[key] = now
+	if e.siteSlowNodes[site] == nil {
+		e.siteSlowNodes[site] = make(map[string]int64)
+	}
+	e.siteSlowNodes[site][node] = now
+	e.cooldownUntil[node] = now + dur
+	e.cooldownNote[node] = fmt.Sprintf("%s/%dm", reason, mins)
+	return fmt.Sprintf("[闭环] %s 冷却扣10分/%d分钟（第%d级 | %s @ %s）", node, mins, cnt, reason, site)
+}
+
+func (e *Engine) recordDeadEventLocked(node, site string, now int64) string {
+	evs := e.deadEvents[node]
+	var kept []deadEvent
+	hosts := make(map[string]bool)
+	for _, ev := range evs {
+		if (now - ev.TS) < DeadWindow {
+			kept = append(kept, ev)
+			hosts[ev.Site] = true
+		}
+	}
+	kept = append(kept, deadEvent{TS: now, Site: site})
+	hosts[site] = true
+	e.deadEvents[node] = kept
+
+	if len(hosts) >= DeadMinHosts || len(kept) >= DeadMinEvents {
+		delete(e.deadEvents, node)
+		return e.applyCooldownLocked(node, site, fmt.Sprintf("死连接 %d站/%d次", len(hosts), len(kept)))
+	}
+	return ""
+}
+
+type wsConnPayload struct {
+	Connections []struct {
+		ID       string   `json:"id"`
+		Upload   int64    `json:"upload"`
+		Download int64    `json:"download"`
+		Chains   []string `json:"chains"`
+		Metadata struct {
+			Host      string `json:"host"`
+			SniffHost string `json:"sniffHost"`
+		} `json:"metadata"`
+	} `json:"connections"`
+}
+
+func (e *Engine) processConnectionsSnapshot(msg []byte) {
+	var snap wsConnPayload
+	if err := json.Unmarshal(msg, &snap); err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	seen := make(map[string]bool, len(snap.Connections))
+	type deltaAgg struct {
+		bytes int64
+		maxDT int64
+	}
+	nodeDelta := make(map[string]*deltaAgg)
+	var logsToEmit []string
+
+	e.mu.Lock()
+	for _, c := range snap.Connections {
+		if c.ID == "" || len(c.Chains) == 0 {
+			continue
+		}
+		node := c.Chains[0]
+		if node == "" || node == "DIRECT" || node == "REJECT" {
+			continue
+		}
+		host := c.Metadata.Host
+		if host == "" {
+			host = c.Metadata.SniffHost
+		}
+		seen[c.ID] = true
+		tr := e.connTrack[c.ID]
+		if tr == nil {
+			tr = &connTrackRec{
+				Node: node, Host: host, FirstSeen: now, LastSeen: now,
+				LastDL: c.Download, LastUL: c.Upload, SeenCount: 1,
+			}
+			e.connTrack[c.ID] = tr
+		} else {
+			dt := now - tr.LastSeen
+			dDL := c.Download - tr.LastDL
+			if dt >= 1 && dt <= 10 && dDL > 0 {
+				agg := nodeDelta[node]
+				if agg == nil {
+					nodeDelta[node] = &deltaAgg{bytes: dDL, maxDT: dt}
+				} else {
+					agg.bytes += dDL
+					if dt > agg.maxDT {
+						agg.maxDT = dt
+					}
+				}
+			}
+			// 1 秒级连续活跃下载窗口：每秒增量 >= 4KB 视为活跃传输，闲置立即清零，彻底免误伤长连接
+			if dt >= 1 && dt <= 10 && dDL >= 4096 {
+				if tr.ActiveDLStart == 0 {
+					tr.ActiveDLStart = tr.LastSeen
+					tr.ActiveDLBytes = 0
+				}
+				tr.ActiveDLBytes += dDL
+			} else if dt >= 1 {
+				tr.ActiveDLStart = 0
+				tr.ActiveDLBytes = 0
+			}
+			tr.LastSeen = now
+			tr.LastDL = c.Download
+			tr.LastUL = c.Upload
+			tr.SeenCount++
+			if tr.Host == "" && host != "" {
+				tr.Host = host
+			}
+		}
+
+		site := normalizeSite(tr.Host)
+		if !tr.DeadReported && site != "" && tr.SeenCount >= 3 && tr.LastUL > 0 && tr.LastDL == 0 && (now-tr.FirstSeen) >= 15 {
+			tr.DeadReported = true
+			if l := e.recordDeadEventLocked(tr.Node, site, now); l != "" {
+				logsToEmit = append(logsToEmit, l)
+			}
+		}
+
+		if site != "" && tr.First1MBAt == 0 && tr.ActiveDLStart > 0 && tr.ActiveDLBytes >= 1048576 {
+			tr.First1MBAt = now
+			cost := now - tr.ActiveDLStart
+			if cost < 1 {
+				cost = 1
+			}
+			bl := e.siteBaseline[site]
+			if bl != nil && bl.Samples >= 3 && cost >= bl.Best*3 && cost >= 15 {
+				if l := e.applyCooldownLocked(node, site, "慢传输首1MB"); l != "" {
+					logsToEmit = append(logsToEmit, l)
+				}
+			}
+			if bl == nil {
+				e.siteBaseline[site] = &baselineRec{Best: cost, Samples: 1, LastTS: now}
+			} else {
+				if cost < bl.Best {
+					bl.Best = cost
+				}
+				bl.Samples++
+				bl.LastTS = now
+			}
+		}
+	}
+
+	// 1 秒级按节点汇总瞬时吞吐（连续 >=2 秒达到 >=10 Mbps 才写入，过滤单秒瞬时毛刺）
+	bwChanged := false
+	activeHigh := make(map[string]bool)
+	for node, agg := range nodeDelta {
+		if agg.maxDT >= 1 && agg.bytes >= 1250000 { // >= 10 Mbps
+			mbps := round1(float64(agg.bytes*8) / float64(agg.maxDT*1000000))
+			if mbps >= BWMinMbps && mbps <= 10000 {
+				activeHigh[node] = true
+				e.bwHighStreak[node]++
+				if e.bwHighStreak[node] >= 2 {
+					rec := e.bwData.Nodes[node]
+					newMbps := mbps
+					oldMbps := 0.0
+					if rec != nil && (now-rec.TS) < BWDecaySec {
+						oldMbps = rec.Mbps
+						if mbps > rec.Mbps {
+							newMbps = round1(rec.Mbps*0.4 + mbps*0.6)
+						} else {
+							newMbps = round1(rec.Mbps*0.8 + mbps*0.2)
+						}
+					}
+					e.bwData.Nodes[node] = &BWRec{Mbps: newMbps, TS: now}
+					e.bwDirty = true
+					bwChanged = true
+					if (now-e.bwLastLog[node]) >= BWLogInterval || (oldMbps > 0 && newMbps >= oldMbps*1.3) {
+						e.bwLastLog[node] = now
+						logsToEmit = append(logsToEmit, fmt.Sprintf("[带宽] 实时流采集 %s %.1f Mbps（综合 %.1f Mbps）", node, mbps, newMbps))
+					}
+				}
+			}
+		}
+	}
+	for node := range e.bwHighStreak {
+		if !activeHigh[node] {
+			delete(e.bwHighStreak, node)
+		}
+	}
+
+	for id, tr := range e.connTrack {
+		if !seen[id] {
+			site := normalizeSite(tr.Host)
+			if !tr.DeadReported && site != "" && tr.SeenCount >= 3 && tr.LastUL > 0 && tr.LastDL == 0 && (tr.LastSeen-tr.FirstSeen) >= 15 {
+				if l := e.recordDeadEventLocked(tr.Node, site, now); l != "" {
+					logsToEmit = append(logsToEmit, l)
+				}
+			}
+			delete(e.connTrack, id)
+		}
+	}
+	var bwCopy BWStore
+	if bwChanged {
+		bwCopy.Nodes = make(map[string]*BWRec, len(e.bwData.Nodes))
+		for k, v := range e.bwData.Nodes {
+			cp := *v
+			bwCopy.Nodes[k] = &cp
+		}
+	}
+	e.mu.Unlock()
+
+	if bwChanged {
+		writeJSONAtomic(BWTmp, bwCopy)
+	}
+	for _, l := range logsToEmit {
+		e.logMsg(l)
+	}
+}
+
+func (e *Engine) processLogEvent(msg []byte) {
+	var ev struct {
+		Type    string `json:"type"`
+		Payload string `json:"payload"`
+	}
+	if err := json.Unmarshal(msg, &ev); err != nil || ev.Payload == "" {
+		return
+	}
+	pl := ev.Payload
+	low := strings.ToLower(pl)
+	if !strings.Contains(low, "timeout") && !strings.Contains(low, "dial") && !strings.Contains(low, "eof") && !strings.Contains(low, "refused") {
+		return
+	}
+
+	now := time.Now().Unix()
+	var trigGroup, trigNode string
+
+	e.mu.Lock()
+	for gname, curNode := range e.lastKnownNow {
+		if curNode == "" {
+			continue
+		}
+		if strings.Contains(pl, curNode) {
+			times := e.nodeErrTimes[curNode]
+			var kept []int64
+			for _, t := range times {
+				if (now - t) < 60 {
+					kept = append(kept, t)
+				}
+			}
+			kept = append(kept, now)
+			e.nodeErrTimes[curNode] = kept
+			if len(kept) >= 5 && (now-e.lastFastTrig[gname]) >= 45 {
+				e.lastFastTrig[gname] = now
+				e.nodeErrTimes[curNode] = nil
+				trigGroup = gname
+				trigNode = curNode
+			}
+			break
+		}
+	}
+	e.mu.Unlock()
+
+	if trigGroup != "" {
+		e.logMsg(fmt.Sprintf("[实时感知] 检测到 %s 在 60s 内连续 5 次内核拨号/超时报错，立刻触发 %s 快速复测", trigNode, trigGroup))
+		select {
+		case e.fastTrigger <- trigGroup:
+		default:
+		}
+	}
+}
+
+func httpToWSURL(apiURL, path, secret string) string {
+	wsBase := strings.Replace(apiURL, "https://", "wss://", 1)
+	wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	if secret != "" {
+		return wsBase + path + sep + "token=" + url.QueryEscape(secret)
+	}
+	return wsBase + path
+}
+
+func (e *Engine) runWSLoop(ctx context.Context, path string, handler func([]byte)) {
+	backoff := 2 * time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		e.mu.Lock()
+		cfg := e.cfg
+		e.mu.Unlock()
+		if cfg.APIURL == "" {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		wsURL := httpToWSURL(cfg.APIURL, path, cfg.APISecret)
+		auth := ""
+		if cfg.APISecret != "" {
+			auth = "Bearer " + cfg.APISecret
+		}
+		conn, err := dialWS(ctx, wsURL, auth)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 10*time.Second {
+				backoff += 2 * time.Second
+			}
+			continue
+		}
+		backoff = 2 * time.Second
+		for {
+			msg, rerr := conn.ReadMessage(35 * time.Second)
+			if rerr != nil {
+				conn.Close()
+				break
+			}
+			if len(msg) > 0 {
+				handler(msg)
+			}
+		}
+	}
+}
+
+func (e *Engine) cleanupMemoryTables(cfg Config) {
+	now := time.Now().Unix()
+	activeGroups := make(map[string]bool)
+	for _, g := range cfg.Groups {
+		if g != "" {
+			activeGroups[g] = true
+		}
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for n, ts := range e.cooldownUntil {
+		if ts <= now {
+			delete(e.cooldownUntil, n)
+			delete(e.cooldownNote, n)
+		}
+	}
+	for n, st := range e.cooldownStrikes {
+		if (now - st.LastTS) >= CooldownResetSec {
+			delete(e.cooldownStrikes, n)
+		}
+	}
+	for k, ts := range e.cooldownDedup {
+		if (now - ts) >= CooldownDedupSec {
+			delete(e.cooldownDedup, k)
+		}
+	}
+	for n, evs := range e.deadEvents {
+		var kept []deadEvent
+		for _, ev := range evs {
+			if (now - ev.TS) < DeadWindow {
+				kept = append(kept, ev)
+			}
+		}
+		if len(kept) == 0 {
+			delete(e.deadEvents, n)
+		} else {
+			e.deadEvents[n] = kept
+		}
+	}
+	for site, slow := range e.siteSlowNodes {
+		for n, ts := range slow {
+			if (now - ts) >= 1800 {
+				delete(slow, n)
+			}
+		}
+		if len(slow) == 0 {
+			delete(e.siteSlowNodes, site)
+		}
+	}
+	if len(e.siteBaseline) > SiteBaselineMax {
+		type item struct {
+			site    string
+			samples int
+			lastTS  int64
+		}
+		var all []item
+		for s, b := range e.siteBaseline {
+			all = append(all, item{s, b.Samples, b.LastTS})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].samples != all[j].samples {
+				return all[i].samples < all[j].samples
+			}
+			return all[i].lastTS < all[j].lastTS
+		})
+		for i := 0; i < len(all)-SiteBaselineMax; i++ {
+			delete(e.siteBaseline, all[i].site)
+		}
+	}
+	for n, rec := range e.bwData.Nodes {
+		if (now - rec.TS) > 604800 {
+			delete(e.bwData.Nodes, n)
+			e.bwDirty = true
+		}
+	}
+	for n, ts := range e.bwLastLog {
+		if (now - ts) > BWLogInterval*2 {
+			delete(e.bwLastLog, n)
+		}
+	}
+	for g := range e.lastStats {
+		if !activeGroups[g] {
+			delete(e.lastStats, g)
+		}
+	}
+	for g := range e.pendingSwitch {
+		if !activeGroups[g] {
+			delete(e.pendingSwitch, g)
+		}
+	}
+	for g := range e.lastKnownNow {
+		if !activeGroups[g] {
+			delete(e.lastKnownNow, g)
+		}
+	}
+	for g, ts := range e.manualHoldUntil {
+		if !activeGroups[g] || ts <= now {
+			delete(e.manualHoldUntil, g)
+		}
+	}
+	for g, ts := range e.switchHoldUntil {
+		if !activeGroups[g] || ts <= now {
+			delete(e.switchHoldUntil, g)
+		}
+	}
+}
+
+func (e *Engine) checkResetFlag() bool {
+	if _, err := os.Stat(ResetFlag); err == nil {
+		_ = os.Remove(ResetFlag)
+		e.mu.Lock()
+		e.history = make(map[string]map[string]*HistRec)
+		e.mu.Unlock()
+		writeJSONAtomic(HistTmp, e.history)
+		writeJSONAtomic(HistDisk, e.history)
+		e.logMsg("已清空所有 24 小时时段自学习历史记忆")
+		return true
+	}
+	return false
+}
+
+func (e *Engine) writeStatusSnapshot(cfg Config, hourKey string) {
+	e.mu.Lock()
+	stats := make([]*GroupStat, 0, len(cfg.Groups))
+	for _, g := range cfg.Groups {
+		if st, ok := e.lastStats[g]; ok && st != nil {
+			stats = append(stats, st)
+		}
+	}
+	e.mu.Unlock()
+	writeJSONAtomic(StatusFile, StatusOutput{
+		Version:         Version,
+		Running:         true,
+		LearningEnabled: cfg.LearningEnabled,
+		HourSlot:        hourKey + ":00-" + hourKey + ":59",
+		UpdatedAt:       time.Now().Format("2006-01-02 15:04:05"),
+		Interval:        cfg.Interval,
+		Probes:          cfg.Probes,
+		Groups:          stats,
+	})
+}
+
+func (e *Engine) flushPersistence(toDisk bool) {
+	e.mu.Lock()
+	histSnap := make(map[string]map[string]*HistRec, len(e.history))
+	for h, m := range e.history {
+		nm := make(map[string]*HistRec, len(m))
+		for k, v := range m {
+			cp := *v
+			nm[k] = &cp
+		}
+		histSnap[h] = nm
+	}
+	dirty := e.bwDirty
+	var bwSnap BWStore
+	if toDisk && dirty {
+		bwSnap.Nodes = make(map[string]*BWRec, len(e.bwData.Nodes))
+		for k, v := range e.bwData.Nodes {
+			cp := *v
+			bwSnap.Nodes[k] = &cp
+		}
+		e.bwDirty = false
+	}
+	e.mu.Unlock()
+
+	writeJSONAtomic(HistTmp, histSnap)
+	if toDisk {
+		writeJSONAtomic(HistDisk, histSnap)
+		if dirty {
+			writeJSONAtomic(BWDisk, bwSnap)
+		}
+	}
+}
+
+func initOpenWrtTimezone() {
+	// OpenWrt 使用 /etc/TZ（如 CST-8）而非 /usr/share/zoneinfo，Go 默认会退回 UTC
+	_, offset := time.Now().Zone()
+	if offset != 0 {
+		return
+	}
+	b, err := os.ReadFile("/etc/TZ")
+	if err != nil {
+		time.Local = time.FixedZone("CST", 8*3600)
+		return
+	}
+	tz := strings.TrimSpace(string(b))
+	if strings.HasPrefix(tz, "CST-8") || strings.Contains(tz, "UTC-8") || tz == "" {
+		time.Local = time.FixedZone("CST", 8*3600)
+	}
+}
+
+func main() {
+	initOpenWrtTimezone()
+	runOnce := flag.Bool("once", false, "run one evaluation round and exit")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	eng := newEngine()
+	cfg := loadUCIConfig()
+	eng.mu.Lock()
+	eng.cfg = cfg
+	eng.mu.Unlock()
+
+	eng.logMsg("SmartSelect v3.0-go 原生实时引擎（WebSocket 1s流感知 + 内核报错秒级触发 + 8并发双源精测）启动")
+
+	if !*runOnce {
+		go eng.runWSLoop(ctx, "/connections", eng.processConnectionsSnapshot)
+		go eng.runWSLoop(ctx, "/logs?level=warning", eng.processLogEvent)
+	}
+
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		eng.checkResetFlag()
+
+		cfg = loadUCIConfig()
+		eng.mu.Lock()
+		eng.cfg = cfg
+		eng.mu.Unlock()
+
+		allProxies := eng.discoverSelectorGroups(ctx, cfg)
+		if !cfg.Enabled && !*runOnce {
+			writeJSONAtomic(StatusFile, StatusOutput{
+				Version:         Version,
+				Running:         false,
+				LearningEnabled: cfg.LearningEnabled,
+				UpdatedAt:       time.Now().Format("2006-01-02 15:04:05"),
+				Groups:          []*GroupStat{},
+			})
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(10 * time.Second):
+				continue
+			}
+		}
+
+		provMap := eng.buildProviderMap(ctx, cfg)
+		hourKey := time.Now().Format("15")
+		anyError := (allProxies == nil)
+
+		for _, gname := range cfg.Groups {
+			if ctx.Err() != nil {
+				break
+			}
+			if gname == "" {
+				continue
+			}
+			st := eng.evaluateGroup(ctx, cfg, gname, hourKey, allProxies, provMap)
+			if st.Error != "" {
+				anyError = true
+			}
+			eng.mu.Lock()
+			eng.lastStats[gname] = st
+			eng.mu.Unlock()
+			eng.writeStatusSnapshot(cfg, hourKey)
+		}
+
+		if len(cfg.Groups) == 0 {
+			eng.writeStatusSnapshot(cfg, hourKey)
+		}
+
+		eng.mu.Lock()
+		eng.roundCounter++
+		rc := eng.roundCounter
+		eng.mu.Unlock()
+
+		flushDisk := *runOnce || (rc%FlushEvery == 0)
+		if flushDisk {
+			eng.cleanupMemoryTables(cfg)
+		}
+		eng.flushPersistence(flushDisk)
+
+		if *runOnce {
+			break
+		}
+
+		sleepSec := cfg.Interval
+		if anyError {
+			sleepSec = 10
+		}
+		timer := time.NewTimer(time.Duration(sleepSec) * time.Second)
+		resetTicker := time.NewTicker(1 * time.Second)
+
+	waitLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				break waitLoop
+			case <-timer.C:
+				break waitLoop
+			case <-resetTicker.C:
+				if eng.checkResetFlag() {
+					break waitLoop
+				}
+			case fastGroup := <-eng.fastTrigger:
+				// 收到内核报错秒级触发：立刻只复测该问题分组，不等 120s！
+				fProxies := eng.discoverSelectorGroups(ctx, cfg)
+				fProv := eng.buildProviderMap(ctx, cfg)
+				fHour := time.Now().Format("15")
+				st := eng.evaluateGroup(ctx, cfg, fastGroup, fHour, fProxies, fProv)
+				eng.mu.Lock()
+				eng.lastStats[fastGroup] = st
+				eng.mu.Unlock()
+				eng.writeStatusSnapshot(cfg, fHour)
+			}
+		}
+		timer.Stop()
+		resetTicker.Stop()
+	}
+
+	// 优雅退出：落盘保存记忆与带宽数据
+	eng.flushPersistence(true)
+	eng.logMsg("SmartSelect v3.0-go 收到停止信号，已保存数据并优雅退出")
+}
