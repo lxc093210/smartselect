@@ -847,6 +847,9 @@ func endpointScore(delays []int, timeouts int) (float64, bool) {
 	} else {
 		delayPen = 10.0 + float64(p90-120)/6.0
 	}
+	if delayPen > 35 {
+		delayPen = 35
+	}
 	jitterPen := math.Min(float64(calcSeriesJitter(delays))/6.0, 15.0)
 	score := 100.0 - lossPct*0.45 - delayPen - jitterPen
 	if score < 0 {
@@ -1618,6 +1621,11 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 		}
 		dur := w.Last - w.Start
 		if dur < 5 || w.Bytes < 2097152 {
+			continue
+		}
+		if dur > 15 {
+			// 超长窗口多为零散小流量，不代表节点吞吐，丢弃重开。
+			w.Start, w.Bytes = now, 0
 			continue
 		}
 		mbps := round1(float64(w.Bytes*8) / float64(dur*1000000))
