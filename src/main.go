@@ -23,16 +23,19 @@ import (
 )
 
 const (
-	Version          = "3.0-go"
+	Version          = "3.1-go"
 	UCIPath          = "/etc/config/smartselect"
 	StatusFile       = "/tmp/smartselect_status.json"
 	GroupsFile       = "/tmp/smartselect_groups.json"
 	LogFile          = "/tmp/smartselect.log"
+	AuditFile        = "/etc/smartselect_audit.log"
 	HistTmp          = "/tmp/smartselect_history.json"
 	HistDisk         = "/etc/smartselect_history.json"
 	BWTmp            = "/tmp/smartselect_bw.json"
 	BWDisk           = "/etc/smartselect_bw.json"
 	ResetFlag        = "/tmp/smartselect_reset_learning"
+	ReprobeFlag      = "/tmp/smartselect_reprobe"
+	AvoidFile        = "/tmp/smartselect_avoid.json"
 	EMAAlpha         = 0.25
 	MaxHistWeight    = 0.30
 	FlushEvery       = 10
@@ -212,6 +215,7 @@ type Engine struct {
 	manualHoldUntil map[string]int64
 	switchHoldUntil map[string]int64
 	nodeErrTimes    map[string][]int64
+	slowEvents      map[string][]deadEvent
 	lastFastTrig    map[string]int64
 	logLines        []string
 	roundCounter    int
@@ -249,6 +253,7 @@ func newEngine() *Engine {
 		manualHoldUntil: make(map[string]int64),
 		switchHoldUntil: make(map[string]int64),
 		nodeErrTimes:    make(map[string][]int64),
+		slowEvents:      make(map[string][]deadEvent),
 		lastFastTrig:    make(map[string]int64),
 		fastTrigger:     make(chan string, 16),
 	}
@@ -318,6 +323,44 @@ func (e *Engine) logMsg(msg string) {
 	out := strings.Join(e.logLines, "\n") + "\n"
 	e.mu.Unlock()
 	_ = os.WriteFile(LogFile, []byte(out), 0644)
+	if isAuditEvent(msg) {
+		auditAppend(line)
+	}
+}
+
+// isAuditEvent 关键决策事件进审计日志；[带宽] 等高频流水不进。
+func isAuditEvent(msg string) bool {
+	if strings.HasPrefix(msg, "[带宽]") {
+		return false
+	}
+	for _, kw := range []string{" -> ", "urgent", "踢断", "[闭环]", "全组超时", "接口异常", "手动切换", "手动保护", "临时避让", "切换失败", "报错", "立即复测", "启动", "退出"} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+var auditMu sync.Mutex
+
+// auditAppend 低频追加；超 2000 行截断保留最新 1500 行。
+func auditAppend(line string) {
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	f, err := os.OpenFile(AuditFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
+	b, err := os.ReadFile(AuditFile)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) > 2000 {
+		_ = os.WriteFile(AuditFile, []byte(strings.Join(lines[len(lines)-1500:], "\n")+"\n"), 0644)
+	}
 }
 
 func (e *Engine) loadHistory() {
@@ -737,7 +780,7 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 			delays = append(delays, res.Delay)
 			bySrc[srcIdx] = append(bySrc[srcIdx], res.Delay)
 			failStreak = 0
-		} else if code == 504 || code == 408 {
+		} else if code == 504 || code == 408 || code == 503 {
 			timeoutCnt++
 			failStreak++
 			if len(delays) == 0 && failStreak >= 2 {
@@ -948,6 +991,71 @@ func (e *Engine) selectFunnelCandidates(ctx context.Context, cfg Config, groupNa
 	return chosen, aliveCnt
 }
 
+
+func loadAvoidMap() map[string]int64 {
+	out := make(map[string]int64)
+	b, err := os.ReadFile(AvoidFile)
+	if err != nil {
+		return out
+	}
+	var raw map[string]int64
+	if json.Unmarshal(b, &raw) != nil {
+		return out
+	}
+	now := time.Now().Unix()
+	for n, until := range raw {
+		if until > now {
+			out[n] = until
+		}
+	}
+	return out
+}
+
+func (e *Engine) kickOldConnections(ctx context.Context, cfg Config, groupName, oldNode string) int {
+	var snap struct {
+		Connections []struct {
+			ID     string   `json:"id"`
+			Chains []string `json:"chains"`
+		} `json:"connections"`
+	}
+	code, err := e.httpGetJSON(ctx, cfg.APIURL+"/connections", cfg.APISecret, 5*time.Second, &snap)
+	if err != nil || code != 200 {
+		return 0
+	}
+	kicked := 0
+	for _, c := range snap.Connections {
+		if c.ID == "" || len(c.Chains) == 0 || c.Chains[0] != oldNode {
+			continue
+		}
+		inGroup := false
+		for _, ch := range c.Chains {
+			if ch == groupName {
+				inGroup = true
+				break
+			}
+		}
+		if !inGroup {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		req, rerr := http.NewRequestWithContext(cctx, http.MethodDelete, cfg.APIURL+"/connections/"+url.PathEscape(c.ID), nil)
+		if rerr == nil {
+			if cfg.APISecret != "" {
+				req.Header.Set("Authorization", "Bearer "+cfg.APISecret)
+			}
+			resp, derr := e.httpClient.Do(req)
+			if derr == nil {
+				resp.Body.Close()
+				if resp.StatusCode == 200 || resp.StatusCode == 204 {
+					kicked++
+				}
+			}
+		}
+		cancel()
+	}
+	return kicked
+}
+
 func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourKey string, allProxies map[string]proxyInfo, provMap map[string]string) *GroupStat {
 	ginfo, ok := allProxies[groupName]
 	if !ok {
@@ -988,6 +1096,18 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		probeList, aliveNodes = e.selectFunnelCandidates(ctx, cfg, groupName, validNodes, current, hourKey)
 	}
 
+	e.mu.Lock()
+	histSnap := make(map[string]*HistRec)
+	if slot, ok := e.history[hourKey]; ok {
+		for _, n := range probeList {
+			if rec, ok2 := slot[n]; ok2 && rec != nil {
+				cp := *rec
+				histSnap[n] = &cp
+			}
+		}
+	}
+	e.mu.Unlock()
+
 	results := e.probeNodesConcurrent(ctx, cfg, probeList, hourKey, provMap)
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Score != results[j].Score {
@@ -995,6 +1115,31 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		}
 		return results[i].Avg < results[j].Avg
 	})
+
+	avoidMap := loadAvoidMap()
+	aliveCnt := 0
+	for i := range results {
+		if !results[i].APIError && results[i].OK > 0 {
+			aliveCnt++
+		}
+		if _, av := avoidMap[results[i].Name]; av {
+			results[i].Cooldown = "临时避让中"
+		}
+	}
+	allDead := len(results) >= 2 && aliveCnt == 0
+	if allDead {
+		e.mu.Lock()
+		if slot, ok := e.history[hourKey]; ok {
+			for _, n := range probeList {
+				if old, has := histSnap[n]; has {
+					slot[n] = old
+				} else {
+					delete(slot, n)
+				}
+			}
+		}
+		e.mu.Unlock()
+	}
 
 	var curStat *NodeStat
 	var bestStat *NodeStat
@@ -1007,16 +1152,30 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		if st.Name == current {
 			curStat = st
 		}
-		if bestStat == nil || st.Score > bestStat.Score {
+		_, stAvoided := avoidMap[st.Name]
+		_, bestAvoided := avoidMap[""]
+		if bestStat != nil {
+			_, bestAvoided = avoidMap[bestStat.Name]
+		}
+		if bestStat == nil || (bestAvoided && !stAvoided) || (bestAvoided == stAvoided && st.Score > bestStat.Score) {
 			bestStat = st
 		}
 	}
 
 	action := "保持当前"
 	e.mu.Lock()
-	if allAPIError {
+	if allDead {
+		action = "全组超时，疑似本地网络波动，本轮跳过"
+		delete(e.pendingSwitch, groupName)
+		e.mu.Unlock()
+		auditAppend(time.Now().Format("2006-01-02 15:04:05 ") + "[" + groupName + "] " + action)
+		e.mu.Lock()
+	} else if allAPIError {
 		action = "接口异常，本轮跳过（不写历史分）"
 		delete(e.pendingSwitch, groupName)
+		e.mu.Unlock()
+		auditAppend(time.Now().Format("2006-01-02 15:04:05 ") + "[" + groupName + "] " + action)
+		e.mu.Lock()
 	} else if bestStat != nil && bestStat.Score > 0 && bestStat.Name != current {
 		curLoss := 100
 		curScore := 0.0
@@ -1025,7 +1184,8 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 			curScore = curStat.Score
 		}
 		urgent := curLoss >= 50 && bestStat.Loss < curLoss
-		better := (bestStat.Score - curScore) >= cfg.SwitchMargin
+		_, curAvoided := avoidMap[current]
+		better := (bestStat.Score - curScore) >= cfg.SwitchMargin || (curAvoided && bestStat.OK > 0)
 
 		if urgent || better {
 			mUntil := e.manualHoldUntil[groupName]
@@ -1068,6 +1228,11 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 						e.mu.Unlock()
 						e.logMsg(fmt.Sprintf("[%s] %s -> %s (%s | 实时%.1f 历史%.1f 综合%.1f)",
 							groupName, oldNode, bestStat.Name, reason, bestStat.LiveScore, bestStat.HistScore, bestStat.Score))
+						if urgent {
+							if kicked := e.kickOldConnections(ctx, cfg, groupName, oldNode); kicked > 0 {
+								e.logMsg(fmt.Sprintf("[%s] urgent 秒切踢断旧节点 %s 的卡死连接 %d 条", groupName, oldNode, kicked))
+							}
+						}
 						e.mu.Lock()
 						current = bestStat.Name
 						curStat = bestStat
@@ -1266,9 +1431,24 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 				cost = 1
 			}
 			bl := e.siteBaseline[site]
+			if bl != nil && (now-bl.LastTS) > 86400 && cost > bl.Best {
+				bl.Best = bl.Best + (cost-bl.Best)/2
+			}
 			if bl != nil && bl.Samples >= 3 && cost >= bl.Best*3 && cost >= 15 {
-				if l := e.applyCooldownLocked(node, site, "慢传输首1MB"); l != "" {
-					logsToEmit = append(logsToEmit, l)
+				evs := e.slowEvents[node]
+				var kept []deadEvent
+				for _, ev := range evs {
+					if (now - ev.TS) < 900 {
+						kept = append(kept, ev)
+					}
+				}
+				kept = append(kept, deadEvent{TS: now, Site: site})
+				e.slowEvents[node] = kept
+				if len(kept) >= 2 {
+					e.slowEvents[node] = nil
+					if l := e.applyCooldownLocked(node, site, "慢传输首1MB(15分钟内2次)"); l != "" {
+						logsToEmit = append(logsToEmit, l)
+					}
 				}
 			}
 			if bl == nil {
@@ -1360,6 +1540,9 @@ func (e *Engine) processLogEvent(msg []byte) {
 	}
 	pl := ev.Payload
 	low := strings.ToLower(pl)
+	if strings.Contains(low, "remote error:") || strings.Contains(low, "ws closed: 1000") || strings.Contains(low, "ws closed: 1001") {
+		return
+	}
 	if !strings.Contains(low, "timeout") && !strings.Contains(low, "dial") && !strings.Contains(low, "eof") && !strings.Contains(low, "refused") {
 		return
 	}
@@ -1543,6 +1726,16 @@ func (e *Engine) cleanupMemoryTables(cfg Config) {
 			delete(e.bwLastLog, n)
 		}
 	}
+for slotKey, slot := range e.history {
+		for n, rec := range slot {
+			if rec == nil || (now-rec.TS) > 7*86400 {
+				delete(slot, n)
+			}
+		}
+		if len(slot) == 0 {
+			delete(e.history, slotKey)
+		}
+	}
 	for g := range e.lastStats {
 		if !activeGroups[g] {
 			delete(e.lastStats, g)
@@ -1668,7 +1861,7 @@ func main() {
 	eng.cfg = cfg
 	eng.mu.Unlock()
 
-	eng.logMsg("SmartSelect v3.0-go 原生实时引擎（WebSocket 1s流感知 + 内核报错秒级触发 + 8并发双源精测）启动")
+	eng.logMsg("SmartSelect v3.1-go 原生实时引擎（WebSocket 1s流感知 + 内核报错秒级触发 + 8并发双源精测）启动")
 
 	if !*runOnce {
 		go eng.runWSLoop(ctx, "/connections", eng.processConnectionsSnapshot)
@@ -1761,6 +1954,11 @@ func main() {
 				if eng.checkResetFlag() {
 					break waitLoop
 				}
+				if _, err := os.Stat(ReprobeFlag); err == nil {
+					_ = os.Remove(ReprobeFlag)
+					eng.logMsg("收到立即复测请求，全组复测一轮")
+					break waitLoop
+				}
 			case fastGroup := <-eng.fastTrigger:
 				// 收到内核报错秒级触发：立刻只复测该问题分组，不等 120s！
 				fProxies := eng.discoverSelectorGroups(ctx, cfg)
@@ -1779,5 +1977,5 @@ func main() {
 
 	// 优雅退出：落盘保存记忆与带宽数据
 	eng.flushPersistence(true)
-	eng.logMsg("SmartSelect v3.0-go 收到停止信号，已保存数据并优雅退出")
+	eng.logMsg("SmartSelect v3.1-go 收到停止信号，已保存数据并优雅退出")
 }

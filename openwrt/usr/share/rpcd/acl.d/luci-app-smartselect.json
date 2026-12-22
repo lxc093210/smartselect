@@ -2,21 +2,46 @@
 	"luci-app-smartselect": {
 		"description": "Grant access to SmartSelect v2.1 node optimizer",
 		"read": {
-			"uci": [ "smartselect" ],
+			"uci": [
+				"smartselect"
+			],
 			"file": {
-				"/tmp/smartselect_status.json": [ "read" ],
-				"/tmp/smartselect_groups.json": [ "read" ],
-				"/tmp/smartselect.log": [ "read" ]
+				"/tmp/smartselect_status.json": [
+					"read"
+				],
+				"/tmp/smartselect_groups.json": [
+					"read"
+				],
+				"/tmp/smartselect.log": [
+					"read"
+				],
+				"/tmp/smartselect_avoid.json": [
+					"read"
+				]
 			},
 			"ubus": {
-				"service": [ "list" ]
+				"service": [
+					"list"
+				]
 			}
 		},
 		"write": {
-			"uci": [ "smartselect" ],
+			"uci": [
+				"smartselect"
+			],
 			"file": {
-				"/etc/init.d/smartselect": [ "exec" ],
-				"/tmp/smartselect_reset_learning": [ "write" ]
+				"/etc/init.d/smartselect": [
+					"exec"
+				],
+				"/tmp/smartselect_reset_learning": [
+					"write"
+				],
+				"/tmp/smartselect_reprobe": [
+					"write"
+				],
+				"/tmp/smartselect_avoid.json": [
+					"write"
+				]
 			}
 		}
 	}
