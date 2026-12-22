@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Version          = "3.1-go"
+	Version          = "3.2-go"
 	UCIPath          = "/etc/config/smartselect"
 	StatusFile       = "/tmp/smartselect_status.json"
 	GroupsFile       = "/tmp/smartselect_groups.json"
@@ -44,7 +44,7 @@ const (
 	FunnelTopHist    = 4
 	ProbeConcurrency = 8
 
-	DeadWindow       = 900  // 15m
+	DeadWindow       = 900 // 15m
 	DeadMinHosts     = 2
 	DeadMinEvents    = 3
 	CooldownResetSec = 7200 // 2h
@@ -52,7 +52,10 @@ const (
 	ManualHoldSec    = 1200 // 20m
 	SwitchHoldSec    = 360  // 6m
 	BWDecaySec       = 43200
-	BWMinMbps        = 10.0
+	BWMinMbps        = 0.5
+	BWUnknownPen     = -3.5
+	HistPrior        = 75.0
+	HistPriorWeight  = 10.0
 	BWLogInterval    = 600
 	SiteBaselineMax  = 500
 )
@@ -91,8 +94,9 @@ type HistRec struct {
 }
 
 type BWRec struct {
-	Mbps float64 `json:"mbps"`
-	TS   int64   `json:"ts"`
+	Mbps    float64 `json:"mbps"`
+	TS      int64   `json:"ts"`
+	Samples int     `json:"samples,omitempty"`
 }
 
 type BWStore struct {
@@ -104,6 +108,7 @@ type NodeStat struct {
 	Loss        int      `json:"loss"`
 	Avg         int      `json:"avg"`
 	Jitter      int      `json:"jitter"`
+	P90         int      `json:"p90,omitempty"`
 	LiveScore   float64  `json:"live_score"`
 	HistScore   float64  `json:"hist_score"`
 	HistSamples int      `json:"hist_samples"`
@@ -186,6 +191,12 @@ type connTrackRec struct {
 	ActiveDLBytes int64
 }
 
+type bwWindowRec struct {
+	Start int64
+	Last  int64
+	Bytes int64
+}
+
 type pendingRec struct {
 	Candidate string
 	Count     int
@@ -201,6 +212,8 @@ type Engine struct {
 	bwDirty         bool
 	bwLastLog       map[string]int64
 	bwHighStreak    map[string]int
+	bwWindow        map[string]*bwWindowRec
+	ipToNode        map[string]string
 	cooldownUntil   map[string]int64
 	cooldownNote    map[string]string
 	cooldownStrikes map[string]*strikeRec
@@ -239,6 +252,8 @@ func newEngine() *Engine {
 		bwData:          BWStore{Nodes: make(map[string]*BWRec)},
 		bwLastLog:       make(map[string]int64),
 		bwHighStreak:    make(map[string]int),
+		bwWindow:        make(map[string]*bwWindowRec),
+		ipToNode:        make(map[string]string),
 		cooldownUntil:   make(map[string]int64),
 		cooldownNote:    make(map[string]string),
 		cooldownStrikes: make(map[string]*strikeRec),
@@ -691,6 +706,10 @@ func calcSeriesJitter(arr []int) int {
 	return maxV - minV
 }
 
+func histShrink(ema float64, samples int) float64 {
+	return round1((ema*float64(samples) + HistPrior*HistPriorWeight) / (float64(samples) + HistPriorWeight))
+}
+
 func (e *Engine) updateAndBlendLocked(nodeName string, liveScore float64, hourKey string, learningEnabled bool) (float64, float64, int) {
 	slot, ok := e.history[hourKey]
 	if !ok {
@@ -702,16 +721,44 @@ func (e *Engine) updateAndBlendLocked(nodeName string, liveScore float64, hourKe
 	var newEMA float64
 	var newSamples int
 	if rec == nil {
-		newEMA = liveScore
-		newSamples = 1
+		// 跨小时继承：以最近其它时段 EMA 为先验，样本减半封顶，避免每小时冷启动。
+		var seed *HistRec
+		for hk, sl := range e.history {
+			if hk == hourKey {
+				continue
+			}
+			if r := sl[nodeName]; r != nil && (seed == nil || r.TS > seed.TS) {
+				seed = r
+			}
+		}
+		if seed != nil && (now-seed.TS) < 7*86400 {
+			prevSamples := seed.Samples / 2
+			if prevSamples > 20 {
+				prevSamples = 20
+			}
+			newEMA = seed.EMA*0.75 + liveScore*0.25
+			newSamples = prevSamples + 1
+		} else {
+			newEMA = liveScore
+			newSamples = 1
+		}
 	} else {
 		prevEMA := rec.EMA
 		prevSamples := rec.Samples
-		if rec.TS > 0 && (now-rec.TS) > 86400 {
+		dt := now - rec.TS
+		if dt > 86400 {
 			prevSamples = prevSamples / 2
 			prevEMA = prevEMA + (liveScore-prevEMA)*0.5
 		}
-		newEMA = prevEMA*(1.0-EMAAlpha) + liveScore*EMAAlpha
+		// EMA 时间衰减：半衰期约 15 分钟，间隔越久新样本权重越大，坏样本不毒整小时。
+		alpha := 1.0 - math.Pow(0.5, float64(dt)/900.0)
+		if alpha < 0.15 {
+			alpha = 0.15
+		}
+		if alpha > 0.65 {
+			alpha = 0.65
+		}
+		newEMA = prevEMA*(1.0-alpha) + liveScore*alpha
 		newSamples = prevSamples + 1
 		if newSamples > 9999 {
 			newSamples = 9999
@@ -719,12 +766,13 @@ func (e *Engine) updateAndBlendLocked(nodeName string, liveScore float64, hourKe
 	}
 	newEMA = round1(newEMA)
 	slot[nodeName] = &HistRec{EMA: newEMA, Samples: newSamples, TS: now}
+	shrunk := histShrink(newEMA, newSamples)
 	if !learningEnabled {
-		return liveScore, newEMA, newSamples
+		return liveScore, shrunk, newSamples
 	}
-	w := math.Min(float64(newSamples)*0.10, MaxHistWeight)
-	final := round1(liveScore*(1.0-w) + newEMA*w)
-	return final, newEMA, newSamples
+	w := math.Min(float64(newSamples)/20.0, MaxHistWeight)
+	final := round1(liveScore*(1.0-w) + shrunk*w)
+	return final, shrunk, newSamples
 }
 
 func (e *Engine) cooldownPenaltyLocked(node string) (float64, string) {
@@ -738,23 +786,73 @@ func (e *Engine) cooldownPenaltyLocked(node string) (float64, string) {
 	return 0, ""
 }
 
+func bwAdjustment(mbps float64, age int64, has bool) float64 {
+	if !has || mbps <= 0 {
+		return BWUnknownPen
+	}
+	adj := math.Log2(mbps/5.0) * 2.0
+	if adj < -8 {
+		adj = -8
+	}
+	if adj > 4 {
+		adj = 4
+	}
+	// 样本越旧越向未知惩罚回归，旧高值不能长期冒充当前吞吐。
+	if age > 0 {
+		frac := float64(age) / float64(BWDecaySec)
+		if frac > 1 {
+			frac = 1
+		}
+		adj = adj*(1-frac) + BWUnknownPen*frac
+	}
+	return round1(adj)
+}
+
 func (e *Engine) bwBonusLocked(node string) (float64, *float64) {
 	rec, ok := e.bwData.Nodes[node]
 	if !ok || rec == nil || rec.Mbps <= 0 {
-		return 0, nil
+		return BWUnknownPen, nil
 	}
 	mbps := rec.Mbps
 	age := time.Now().Unix() - rec.TS
 	if age >= BWDecaySec {
-		return 0, &mbps
+		return BWUnknownPen, nil
 	}
-	var base float64
-	if mbps >= 80 {
-		base = 2
-	} else if mbps >= 40 {
-		base = 1
+	return bwAdjustment(mbps, age, true), &mbps
+}
+
+func p90Of(arr []int) int {
+	if len(arr) == 0 {
+		return 0
 	}
-	return round1(base * (1.0 - float64(age)/float64(BWDecaySec))), &mbps
+	cp := append([]int(nil), arr...)
+	sort.Ints(cp)
+	idx := int(math.Ceil(float64(len(cp))*0.9)) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	return cp[idx]
+}
+
+func endpointScore(delays []int, timeouts int) (float64, bool) {
+	total := len(delays) + timeouts
+	if total == 0 || len(delays) == 0 {
+		return 0, false
+	}
+	lossPct := float64(timeouts) * 100.0 / float64(total)
+	p90 := p90Of(delays)
+	var delayPen float64
+	if p90 <= 120 {
+		delayPen = float64(p90) / 12.0
+	} else {
+		delayPen = 10.0 + float64(p90-120)/6.0
+	}
+	jitterPen := math.Min(float64(calcSeriesJitter(delays))/6.0, 15.0)
+	score := 100.0 - lossPct*0.45 - delayPen - jitterPen
+	if score < 0 {
+		score = 0
+	}
+	return round1(score), true
 }
 
 func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey string, provMap map[string]string) NodeStat {
@@ -762,11 +860,19 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 	ep2 := buildProbeEndpoint(cfg, nodeName, provMap, getSecondaryTestURL(cfg))
 	reqTimeout := time.Duration(cfg.TimeoutMS)*time.Millisecond + 2*time.Second
 
+	probes := cfg.Probes
+	if probes < 6 {
+		probes = 6
+	}
+	if probes > 8 {
+		probes = 8
+	}
 	var delays []int
 	var bySrc [2][]int
+	var timeoutBySrc [2]int
 	failStreak, apiErrCnt, timeoutCnt := 0, 0, 0
 
-	for i := 0; i < cfg.Probes; i++ {
+	for i := 0; i < probes; i++ {
 		srcIdx := i % 2
 		ep := ep1
 		if srcIdx == 1 {
@@ -782,6 +888,7 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 			failStreak = 0
 		} else if code == 504 || code == 408 || code == 503 {
 			timeoutCnt++
+			timeoutBySrc[srcIdx]++
 			failStreak++
 			if len(delays) == 0 && failStreak >= 2 {
 				break
@@ -792,7 +899,7 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 				break
 			}
 		}
-		if i < cfg.Probes-1 {
+		if i < probes-1 {
 			select {
 			case <-ctx.Done():
 				break
@@ -818,12 +925,12 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 		}
 		return NodeStat{
 			Name: nodeName, Loss: 100, HistScore: hScore, HistSamples: hSamples,
-			Total: cfg.Probes, APIError: true,
+			Total: probes, APIError: true,
 		}
 	}
 
 	lossPct := int(math.Floor(float64(validCnt-okCnt)*100.0/float64(validCnt) + 0.5))
-	avg, jitter := 0, 0
+	avg, jitter, p90 := 0, 0, 0
 	liveScore := 0.0
 	if okCnt > 0 {
 		sum := 0
@@ -831,27 +938,22 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 			sum += d
 		}
 		avg = int(math.Floor(float64(sum)/float64(okCnt) + 0.5))
-		if len(bySrc[0]) >= 2 || len(bySrc[1]) >= 2 {
-			j1 := calcSeriesJitter(bySrc[0])
-			j2 := calcSeriesJitter(bySrc[1])
-			if j1 > j2 {
-				jitter = j1
-			} else {
-				jitter = j2
-			}
-		} else {
-			jitter = calcSeriesJitter(delays)
+		p90 = p90Of(delays)
+		j1 := calcSeriesJitter(bySrc[0])
+		j2 := calcSeriesJitter(bySrc[1])
+		jitter = j1
+		if j2 > jitter {
+			jitter = j2
 		}
-		var delayPen float64
-		if avg <= 120 {
-			delayPen = float64(avg) / 12.0
-		} else {
-			delayPen = 10.0 + float64(avg-120)/6.0
-		}
-		jitterPen := math.Min(float64(jitter)/15.0, 20.0)
-		liveScore = 100.0 - float64(lossPct)*0.85 - delayPen - jitterPen
-		if liveScore < 0 {
-			liveScore = 0
+		s0, ok0 := endpointScore(bySrc[0], timeoutBySrc[0])
+		s1, ok1 := endpointScore(bySrc[1], timeoutBySrc[1])
+		switch {
+		case ok0 && ok1:
+			liveScore = math.Min(s0, s1)
+		case ok0:
+			liveScore = math.Max(0, s0-15)
+		case ok1:
+			liveScore = math.Max(0, s1-15)
 		}
 		liveScore = round1(liveScore)
 	}
@@ -862,7 +964,7 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 	}
 	cdPen, cdNote := e.cooldownPenaltyLocked(nodeName)
 	bwAdd, bwMbps := e.bwBonusLocked(nodeName)
-	if cdPen > 0 {
+	if cdPen > 0 && bwAdd > 0 {
 		bwAdd = 0
 	}
 	if okCnt > 0 {
@@ -870,15 +972,15 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 	}
 
 	var bwBonusPtr *float64
-	if bwAdd > 0 {
+	if bwAdd != 0 {
 		v := bwAdd
 		bwBonusPtr = &v
 	}
 
 	return NodeStat{
-		Name: nodeName, Loss: lossPct, Avg: avg, Jitter: jitter,
+		Name: nodeName, Loss: lossPct, Avg: avg, Jitter: jitter, P90: p90,
 		LiveScore: liveScore, HistScore: histEMA, HistSamples: histSamples,
-		Score: finalScore, OK: okCnt, Total: cfg.Probes,
+		Score: finalScore, OK: okCnt, Total: probes,
 		Cooldown: cdNote, BWMbps: bwMbps, BWBonus: bwBonusPtr,
 	}
 }
@@ -991,7 +1093,6 @@ func (e *Engine) selectFunnelCandidates(ctx context.Context, cfg Config, groupNa
 	return chosen, aliveCnt
 }
 
-
 func loadAvoidMap() map[string]int64 {
 	out := make(map[string]int64)
 	b, err := os.ReadFile(AvoidFile)
@@ -1054,6 +1155,17 @@ func (e *Engine) kickOldConnections(ctx context.Context, cfg Config, groupName, 
 		cancel()
 	}
 	return kicked
+}
+
+func statDetail(st *NodeStat) string {
+	if st == nil {
+		return "无样本"
+	}
+	bw := "未知"
+	if st.BWMbps != nil {
+		bw = fmt.Sprintf("%.1fMbps", *st.BWMbps)
+	}
+	return fmt.Sprintf("loss=%d%% avg=%d p90=%d jitter=%d live=%.1f hist=%.1f samples=%d bw=%s score=%.1f", st.Loss, st.Avg, st.P90, st.Jitter, st.LiveScore, st.HistScore, st.HistSamples, bw, st.Score)
 }
 
 func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourKey string, allProxies map[string]proxyInfo, provMap map[string]string) *GroupStat {
@@ -1185,7 +1297,25 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		}
 		urgent := curLoss >= 50 && bestStat.Loss < curLoss
 		_, curAvoided := avoidMap[current]
-		better := (bestStat.Score - curScore) >= cfg.SwitchMargin || (curAvoided && bestStat.OK > 0)
+		effMargin := cfg.SwitchMargin
+		effConfirm := cfg.ConfirmRounds
+		curSamples := 0
+		if curStat != nil {
+			curSamples = curStat.HistSamples
+		}
+		if bestStat.HistSamples < 20 || curSamples < 20 {
+			if effMargin < 12 {
+				effMargin = 12
+			}
+			if effConfirm < 4 {
+				effConfirm = 4
+			}
+		}
+		better := (bestStat.Score-curScore) >= effMargin || (curAvoided && bestStat.OK > 0)
+		// 候选无带宽样本、当前带宽已证实 >=20Mbps 时，非 urgent 不切换。
+		if !urgent && !curAvoided && bestStat.BWMbps == nil && curStat != nil && curStat.BWMbps != nil && *curStat.BWMbps >= 20 {
+			better = false
+		}
 
 		if urgent || better {
 			mUntil := e.manualHoldUntil[groupName]
@@ -1212,7 +1342,7 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 					p = &pendingRec{Candidate: bestStat.Name, Count: 1}
 					e.pendingSwitch[groupName] = p
 				}
-				if urgent || p.Count >= cfg.ConfirmRounds {
+				if urgent || p.Count >= effConfirm {
 					oldNode := current
 					cnt := p.Count
 					e.mu.Unlock()
@@ -1226,8 +1356,8 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 							reason = fmt.Sprintf("连续 %d 轮综合分领先 %.1f 分", cnt, bestStat.Score-curScore)
 						}
 						e.mu.Unlock()
-						e.logMsg(fmt.Sprintf("[%s] %s -> %s (%s | 实时%.1f 历史%.1f 综合%.1f)",
-							groupName, oldNode, bestStat.Name, reason, bestStat.LiveScore, bestStat.HistScore, bestStat.Score))
+						e.logMsg(fmt.Sprintf("[%s] %s -> %s (%s | 候选 %s | 当前 %s)",
+							groupName, oldNode, bestStat.Name, reason, statDetail(bestStat), statDetail(curStat)))
 						if urgent {
 							if kicked := e.kickOldConnections(ctx, cfg, groupName, oldNode); kicked > 0 {
 								e.logMsg(fmt.Sprintf("[%s] urgent 秒切踢断旧节点 %s 的卡死连接 %d 条", groupName, oldNode, kicked))
@@ -1247,7 +1377,10 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 						action = fmt.Sprintf("切换失败 (HTTP %d)", code)
 					}
 				} else {
-					action = fmt.Sprintf("观察中 (%d/%d): 候选 %s", p.Count, cfg.ConfirmRounds, bestStat.Name)
+					action = fmt.Sprintf("观察中 (%d/%d): 候选 %s", p.Count, effConfirm, bestStat.Name)
+					if p.Count == 1 {
+						auditAppend(time.Now().Format("2006-01-02 15:04:05 ") + fmt.Sprintf("[%s] 观察候选 %s（%s）| 当前 %s（%s）margin=%.1f confirm=%d", groupName, bestStat.Name, statDetail(bestStat), current, statDetail(curStat), effMargin, effConfirm))
+					}
 				}
 			}
 		} else {
@@ -1341,8 +1474,9 @@ type wsConnPayload struct {
 		Download int64    `json:"download"`
 		Chains   []string `json:"chains"`
 		Metadata struct {
-			Host      string `json:"host"`
-			SniffHost string `json:"sniffHost"`
+			Host          string `json:"host"`
+			SniffHost     string `json:"sniffHost"`
+			DestinationIP string `json:"destinationIP"`
 		} `json:"metadata"`
 	} `json:"connections"`
 }
@@ -1369,6 +1503,9 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 		node := c.Chains[0]
 		if node == "" || node == "DIRECT" || node == "REJECT" {
 			continue
+		}
+		if c.Metadata.DestinationIP != "" {
+			e.ipToNode[c.Metadata.DestinationIP] = node
 		}
 		host := c.Metadata.Host
 		if host == "" {
@@ -1463,41 +1600,68 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 		}
 	}
 
-	// 1 秒级按节点汇总瞬时吞吐（连续 >=2 秒达到 >=10 Mbps 才写入，过滤单秒瞬时毛刺）
+	// 真实吞吐滚动窗口：高低速都落盘。活跃窗口 >=5 秒且 >=512KB 才评估，
+	// 避免小流量浏览误判；低速持续大流量触发 provisional 冷却兜底。
 	bwChanged := false
-	activeHigh := make(map[string]bool)
 	for node, agg := range nodeDelta {
-		if agg.maxDT >= 1 && agg.bytes >= 1250000 { // >= 10 Mbps
-			mbps := round1(float64(agg.bytes*8) / float64(agg.maxDT*1000000))
-			if mbps >= BWMinMbps && mbps <= 10000 {
-				activeHigh[node] = true
-				e.bwHighStreak[node]++
-				if e.bwHighStreak[node] >= 2 {
-					rec := e.bwData.Nodes[node]
-					newMbps := mbps
-					oldMbps := 0.0
-					if rec != nil && (now-rec.TS) < BWDecaySec {
-						oldMbps = rec.Mbps
-						if mbps > rec.Mbps {
-							newMbps = round1(rec.Mbps*0.4 + mbps*0.6)
-						} else {
-							newMbps = round1(rec.Mbps*0.8 + mbps*0.2)
-						}
-					}
-					e.bwData.Nodes[node] = &BWRec{Mbps: newMbps, TS: now}
-					e.bwDirty = true
-					bwChanged = true
-					if (now-e.bwLastLog[node]) >= BWLogInterval || (oldMbps > 0 && newMbps >= oldMbps*1.3) {
-						e.bwLastLog[node] = now
-						logsToEmit = append(logsToEmit, fmt.Sprintf("[带宽] 实时流采集 %s %.1f Mbps（综合 %.1f Mbps）", node, mbps, newMbps))
-					}
+		if agg.bytes < 65536 {
+			continue
+		}
+		w := e.bwWindow[node]
+		if w == nil || now-w.Last > 15 {
+			w = &bwWindowRec{Start: now - agg.maxDT, Last: now, Bytes: agg.bytes}
+			e.bwWindow[node] = w
+		} else {
+			w.Bytes += agg.bytes
+			w.Last = now
+		}
+		dur := w.Last - w.Start
+		if dur < 5 || w.Bytes < 524288 {
+			continue
+		}
+		mbps := round1(float64(w.Bytes*8) / float64(dur*1000000))
+		winBytes, winDur := w.Bytes, dur
+		w.Start, w.Bytes = now, 0
+		if mbps < BWMinMbps || mbps > 10000 {
+			continue
+		}
+		rec := e.bwData.Nodes[node]
+		newMbps, oldMbps, samples := mbps, 0.0, 1
+		if rec != nil && (now-rec.TS) < BWDecaySec {
+			oldMbps = rec.Mbps
+			samples = rec.Samples + 1
+			if mbps > rec.Mbps {
+				newMbps = round1(rec.Mbps*0.4 + mbps*0.6)
+			} else {
+				// 低速快速下修，不让旧高值掩盖当前塌陷。
+				newMbps = round1(rec.Mbps*0.5 + mbps*0.5)
+			}
+		}
+		e.bwData.Nodes[node] = &BWRec{Mbps: newMbps, TS: now, Samples: samples}
+		e.bwDirty = true
+		bwChanged = true
+		if (now-e.bwLastLog[node]) >= BWLogInterval || (oldMbps > 0 && (newMbps >= oldMbps*1.3 || newMbps <= oldMbps*0.6)) {
+			e.bwLastLog[node] = now
+			logsToEmit = append(logsToEmit, fmt.Sprintf("[带宽] 实时流采集 %s %.1f Mbps（综合 %.1f Mbps，窗口 %ds）", node, mbps, newMbps, winDur))
+		}
+		// 真实吞吐兜底：当前选中节点持续 <3Mbps 大流量，provisional 冷却 10 分钟。
+		if mbps < 3 && winBytes >= 2097152 && winDur >= 8 {
+			isCurrent := false
+			for _, cur := range e.lastKnownNow {
+				if cur == node {
+					isCurrent = true
 				}
+			}
+			if isCurrent && e.cooldownUntil[node] <= now {
+				e.cooldownUntil[node] = now + 600
+				e.cooldownNote[node] = "真实吞吐<3Mbps/10m"
+				logsToEmit = append(logsToEmit, fmt.Sprintf("[闭环] %s 真实吞吐 %.1fMbps 持续 %ds，provisional 冷却扣10分/10分钟", node, mbps, winDur))
 			}
 		}
 	}
-	for node := range e.bwHighStreak {
-		if !activeHigh[node] {
-			delete(e.bwHighStreak, node)
+	for node, w := range e.bwWindow {
+		if now-w.Last > 15 {
+			delete(e.bwWindow, node)
 		}
 	}
 
@@ -1555,7 +1719,16 @@ func (e *Engine) processLogEvent(msg []byte) {
 		if curNode == "" {
 			continue
 		}
-		if strings.Contains(pl, curNode) {
+		matched := strings.Contains(pl, curNode)
+		if !matched {
+			for ip, n := range e.ipToNode {
+				if n == curNode && strings.Contains(pl, ip) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			times := e.nodeErrTimes[curNode]
 			var kept []int64
 			for _, t := range times {
@@ -1726,7 +1899,7 @@ func (e *Engine) cleanupMemoryTables(cfg Config) {
 			delete(e.bwLastLog, n)
 		}
 	}
-for slotKey, slot := range e.history {
+	for slotKey, slot := range e.history {
 		for n, rec := range slot {
 			if rec == nil || (now-rec.TS) > 7*86400 {
 				delete(slot, n)
@@ -1861,7 +2034,7 @@ func main() {
 	eng.cfg = cfg
 	eng.mu.Unlock()
 
-	eng.logMsg("SmartSelect v3.1-go 原生实时引擎（WebSocket 1s流感知 + 内核报错秒级触发 + 8并发双源精测）启动")
+	eng.logMsg("SmartSelect v" + Version + " 原生实时引擎（WebSocket 1s流感知 + 内核报错秒级触发 + 8并发双源精测）启动")
 
 	if !*runOnce {
 		go eng.runWSLoop(ctx, "/connections", eng.processConnectionsSnapshot)
@@ -1977,5 +2150,5 @@ func main() {
 
 	// 优雅退出：落盘保存记忆与带宽数据
 	eng.flushPersistence(true)
-	eng.logMsg("SmartSelect v3.1-go 收到停止信号，已保存数据并优雅退出")
+	eng.logMsg("SmartSelect v" + Version + " 收到停止信号，已保存数据并优雅退出")
 }

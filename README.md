@@ -4,7 +4,7 @@ OpenWrt / ImmortalWrt 旁路由插件：接管 OpenClash 的手动策略组，�
 
 ## 现状（重要）
 
-- 现行版 **v3.1-go**：Go 原生引擎 + WebSocket 实时流，2026-12-19 上机。
+- 现行版 **v3.2-go**：Go 原生引擎 + WebSocket 实时流，2026-12-19 上机。
 - **Go 源码已补进 `src/`**（`src/go.mod`、`src/main.go`、`src/ws.go`，纯标准库零外部依赖），与路由器 2026-12-19 上机运行的现行版 `v3.0-go`（下方 `bin/smartselect`）**完全对应、零源码差异**。仓库含 init 脚本 + LuCI 前端 + 脱敏配置模板，源码为唯一正本。
 - `legacy-lua/smartselect.lua` 是 Lua 时代的最后版本（v2.9 前后），仅作参考/回滚，已脱敏（硬编码密钥已移除，改从 UCI 读）。
 
@@ -92,3 +92,13 @@ go build -trimpath -ldflags="-s -w" -o ..\bin\smartselect .
 - 历史记忆清理超 7 天陈旧节点，护闪存。
 - LuCI v31.js：顶部「立即复测」按钮；节点行「避让/取消避让」（2 小时，/tmp 文件，重启清空，全组无可用自动兜底）。
 - 关键决策审计日志 `/etc/smartselect_audit.log`：仅记录切换/urgent 踢断/闭环冷却/全组超时门控/手动保护/临时避让/切换失败等关键事件（跳过 [带宽] 流水），低频追加，超 2000 行截断保留最新 1500 行；不影响 /tmp/smartselect.log 100 行展示。
+
+### v3.2-go（2026-12-22）
+- 带宽连续评分 `clamp(log2(Mbps/5)*2,-8,+4)`，无样本/过期样本 -3.5 分未知惩罚；真实吞吐滚动窗口（≥5 秒且 ≥512KB）高低速都落盘，低速快速下修旧高值。候选无带宽样本且当前 ≥20Mbps 时非 urgent 不切换。
+- 冷启动置信收缩：历史分向 75 分先验收缩，权重 samples/20 封顶 0.30；候选或当前样本 <20 时 margin 至少 12、confirm 至少 4 轮。
+- 丢包平滑：探针至少 6 次，丢包系数 0.85→0.45。
+- 双端点分别评分取低者，延迟用 p90，抖动扣分 min(jitter/6,15)。
+- EMA 时间衰减（半衰期约 15 分钟）+ 跨小时继承先验，不再每小时冷启动。
+- 真实吞吐兜底：当前节点持续 <3Mbps 且窗口 ≥2MB/8 秒，provisional 冷却 10 分钟；日志触发支持按连接 destinationIP 映射节点。
+- 审计补全：切换/观察日志同时记录候选与当前节点的 loss/avg/p90/jitter/live/hist/samples/bw/score。
+- 验证：go vet、go test（带宽/收缩/单次超时/跨小时继承）通过，linux/amd64 构建成功。
