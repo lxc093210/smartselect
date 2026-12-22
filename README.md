@@ -4,16 +4,17 @@ OpenWrt / ImmortalWrt 旁路由插件：接管 OpenClash 的手动策略组，�
 
 ## 现状（重要）
 
-- 现行版 **v3.2-go**：Go 原生引擎 + WebSocket 实时流，2026-12-19 上机。
+- 仓库版 **v3.3-go**（少测、少切、手动优先，2026-12-22 改，未部署路由器）；路由器现行仍为 v3.2-go。
 - **Go 源码已补进 `src/`**（`src/go.mod`、`src/main.go`、`src/ws.go`，纯标准库零外部依赖），与路由器 2026-12-19 上机运行的现行版 `v3.0-go`（下方 `bin/smartselect`）**完全对应、零源码差异**。仓库含 init 脚本 + LuCI 前端 + 脱敏配置模板，源码为唯一正本。
 - `legacy-lua/smartselect.lua` 是 Lua 时代的最后版本（v2.9 前后），仅作参考/回滚，已脱敏（硬编码密钥已移除，改从 UCI 读）。
 
 ## 功能
 
 - 托管手动策略组（默认五组：洛杉矶/硅谷/香港/三毛/良心手动），自动组交给 mihomo smart 内核，互不打架。
-- 被动采集真实连接的带宽与首字节，只有扛过真实流量的节点才有带宽记录；周期探针测延迟。
-- 切换迟滞：`switch_margin` + `confirm_rounds` 防乒乓切换。
-- 停滞视频流踢断（v2.8 引入）：真故障时秒切并断开卡死连接。
+- **少测**：`watch_interval`（默认 60 秒）只测各组当前节点；`scan_interval`（默认 1200 秒）才全组扫描，保存可用前 3 名备用。
+- **少切 / 手动优先**：手动选的节点不因分数高被切走。当前节点变差（丢包 ≥50% 或 p90 >800ms）连续 3 轮才启动切换，一轮正常清零，接口报错不计变差；切换时按备用顺序复测、切第一个正常的，备用都不行立即全组扫描，全部超时保持不动。临时避让/冷却中的节点不作首选。内核报错快速复测走同一套判断，`confirm_rounds`/urgent 不绕过连续变差规则。
+- `manual_hold_min`：0 = 手动节点保持到失效（默认）；>0 时保护期过后扫描才允许按 `switch_margin` + `confirm_rounds` 分数切换。`list lock_groups` 锁定的组只监测、永不切换。手动状态与 lastKnownNow 持久化到 `/etc/smartselect_state.json`，重启有效。
+- 被动采集真实连接的带宽与首字节；低于 3Mbps 的带宽样本至少两个网站达到 64KB/s 才记录，防单站慢误判。
 - LuCI 页面（`openwrt/www/.../v31.js`）看状态、改配置。
 
 ## 从源码构建
@@ -56,6 +57,7 @@ go build -trimpath -ldflags="-s -w" -o ..\bin\smartselect .
 | `/tmp/smartselect.log` | 日志 |
 | `/etc/smartselect_history.json` | 学习数据（持久化） |
 | `/etc/smartselect_bw.json` | 带宽记录 |
+| `/etc/smartselect_state.json` | 手动状态与 lastKnownNow（持久化） |
 | `/tmp/smartselect_groups.json` | 组状态 |
 
 ## 维护约定
@@ -102,3 +104,8 @@ go build -trimpath -ldflags="-s -w" -o ..\bin\smartselect .
 - 真实吞吐兜底：当前节点持续 <3Mbps 且窗口 ≥2MB/8 秒，provisional 冷却 10 分钟；日志触发支持按连接 destinationIP 映射节点。
 - 审计补全：切换/观察日志同时记录候选与当前节点的 loss/avg/p90/jitter/live/hist/samples/bw/score。
 - 验证：go vet、go test（带宽/收缩/单次超时/跨小时继承）通过，linux/amd64 构建成功。
+
+### v3.3-go（2026-12-22，未部署）
+- **修 bug（smartselect-fix.patch 7 项）**：DIRECT/REJECT 不接管；当前节点接口报错本轮不切换不踢连接；<3Mbps 带宽样本至少两站达 64KB/s 才记录；日志按完整节点名匹配（“香港 1”≠“香港 10”）；ipToNode 定期清空；probeNode 标签 break；probes 默认/下限统一 6。
+- **少测少切手动优先**：watch 60 秒只盯当前节点，变差（丢包 ≥50% 或 p90 >800ms）连续 3 轮才切、一轮正常清零、接口报错不计；scan 1200 秒全组扫描存可用前 3 名备用，切换按序复测、备用全失效立即全组扫描、全超时保持不动；避让/冷却不作首选；手动状态与 lastKnownNow 落盘 `/etc/smartselect_state.json`；新增 UCI `watch_interval`/`scan_interval`/`manual_hold_min`/`list lock_groups`，LuCI v31.js 同步配置项。切换日志写清从哪个切到哪个、原因、切换前数据。
+- **验证证据**：`go vet ./...`、`go test -race ./...`（httptest 覆盖 DIRECT/接口报错/全组超时不切换、手动后更高分不切换、连续 3 轮变差切备用、差 2 轮恢复不切换、锁定组不切换、重启手动状态保留、watch 只测当前、备用失效全组扫描、p90 变差、配置解析）、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` 均通过。未部署路由器。

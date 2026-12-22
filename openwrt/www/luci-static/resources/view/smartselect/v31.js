@@ -258,7 +258,7 @@ function renderStatusPanel(running, statusObj, logText) {
 			E('div', { 'class': 'ss-kpi' }, [
 				E('div', { 'class': 'ss-kpi-label' }, '托管分组 / 总节点'),
 				E('div', { 'class': 'ss-kpi-val' }, groups.length + ' 组 · ' + totalNodes),
-				E('div', { 'class': 'ss-kpi-sub' }, running ? '4 并发双源精测运行中' : '守护进程已停止')
+				E('div', { 'class': 'ss-kpi-sub' }, running ? '只盯当前节点，连续变差才切' : '守护进程已停止')
 			]),
 			E('div', { 'class': 'ss-kpi' }, [
 				E('div', { 'class': 'ss-kpi-label' }, '当前平均综合分'),
@@ -272,8 +272,8 @@ function renderStatusPanel(running, statusObj, logText) {
 			]),
 			E('div', { 'class': 'ss-kpi' }, [
 				E('div', { 'class': 'ss-kpi-label' }, '探测与闭环频率'),
-				E('div', { 'class': 'ss-kpi-val' }, (statusObj && statusObj.interval || 120) + 's / ' + (statusObj && statusObj.probes || 4) + '包'),
-				E('div', { 'class': 'ss-kpi-sub' }, '10s 流量闭环心跳')
+				E('div', { 'class': 'ss-kpi-val' }, (statusObj && (statusObj.watch_interval || statusObj.interval) || 60) + 's 盯当前 / ' + (statusObj && statusObj.scan_interval || 1200) + 's 扫描 / ' + (statusObj && statusObj.probes || 6) + '包'),
+				E('div', { 'class': 'ss-kpi-sub' }, '少测少切 · 手动优先')
 			])
 		])
 	]);
@@ -460,8 +460,8 @@ return view.extend({
 			? groupsObj.groups.filter(function (g) { return g.kind === 'node_group'; })
 			: [];
 
-		m = new form.Map('smartselect', '节点智选 v2.7（SmartSelect）',
-			'自动发现 OpenClash 配置内全部纯节点手动组，支持 Cloudflare+gstatic 双源分源抖动精测、分段延迟打分、连续活跃传输闭环、手动保护/防乒乓、分级退避冷却与 24 小时时段自学习。');
+		m = new form.Map('smartselect', '节点智选 v3.3（SmartSelect）',
+			'少测、少切、手动优先：平时只盯各组当前节点，定期全组扫描保存备用；手动选的节点不因分数高被切走，连续 3 轮变差才切到可用备用。');
 
 		s = m.section(form.NamedSection, 'global', 'main', '智选策略配置');
 		s.anonymous = true;
@@ -614,22 +614,37 @@ return view.extend({
 
 		o.isValid = function () { return true; };
 
-		o = s.option(form.Value, 'interval', '检测间隔（秒）');
+		o = s.option(form.Value, 'watch_interval', '盯当前节点间隔（秒）',
+			'平时只测各组当前节点；变差（丢包 ≥ 50% 或 p90 > 800ms）连续 3 轮才启动切换，一轮正常清零，接口报错不计变差。');
 		o.datatype = 'range(15,600)';
-		o.default = '120';
+		o.default = '60';
+
+		o = s.option(form.Value, 'scan_interval', '全组扫描间隔（秒）',
+			'全组扫描只更新可用前 3 名备用节点，默认不因分数切换。');
+		o.datatype = 'range(60,86400)';
+		o.default = '1200';
+
+		o = s.option(form.Value, 'manual_hold_min', '手动保护时长（分钟）',
+			'0 = 手动选的节点一直保持、直到连续变差失效才换；大于 0 时保护期过后，扫描时才允许按分差与确认轮次切换。');
+		o.datatype = 'range(0,10080)';
+		o.default = '0';
+
+		o = s.option(form.MultiValue, 'lock_groups', '锁定组（只监测不切换）',
+			'锁定的组照常监测与更新备用，但任何情况都不自动切换。');
+		groupItems.forEach(function (it) { o.value(it.key, it.label); });
 
 		o = s.option(form.Value, 'probes', '每轮连续测速次数',
-			'建议 3~5 次，连续多包才能测出真实丢包率和抖动。');
-		o.datatype = 'range(2,8)';
-		o.default = '4';
+			'至少 6 次，连续多包才能测出真实丢包率和抖动。');
+		o.datatype = 'range(6,8)';
+		o.default = '6';
 
 		o = s.option(form.Value, 'switch_margin', '防抖分差阈值（分）',
-			'当前节点正常时，候选节点需至少高出该分数才会触发观察切换（推荐 8~10 分）；若当前节点丢包 ≥ 50% 则立即秒切。');
+			'仅手动保护期（manual_hold_min > 0）已过后的分数切换使用；变差切换不看分差。');
 		o.datatype = 'range(5,50)';
 		o.default = '8';
 
 		o = s.option(form.Value, 'confirm_rounds', '连续确认轮次',
-			'非严重丢包场景下连续几轮确认候选更优才切换，避免来回抖动。');
+			'仅手动保护期已过后的分数切换使用，连续几次扫描确认候选更优才切换。');
 		o.datatype = 'range(1,5)';
 		o.default = '2';
 
