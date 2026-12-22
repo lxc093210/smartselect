@@ -949,7 +949,8 @@ func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey st
 		s1, ok1 := endpointScore(bySrc[1], timeoutBySrc[1])
 		switch {
 		case ok0 && ok1:
-			liveScore = math.Min(s0, s1)
+			// 双端点取低者为主、高者为辅，避免单端点尖峰把 live 打到 0。
+			liveScore = math.Min(s0, s1)*0.7 + math.Max(s0, s1)*0.3
 		case ok0:
 			liveScore = math.Max(0, s0-15)
 		case ok1:
@@ -1600,7 +1601,7 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 		}
 	}
 
-	// 真实吞吐滚动窗口：高低速都落盘。活跃窗口 >=5 秒且 >=512KB 才评估，
+	// 真实吞吐滚动窗口：高低速都落盘。活跃窗口 >=5 秒且 >=2MB 才评估，
 	// 避免小流量浏览误判；低速持续大流量触发 provisional 冷却兜底。
 	bwChanged := false
 	for node, agg := range nodeDelta {
@@ -1616,7 +1617,7 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 			w.Last = now
 		}
 		dur := w.Last - w.Start
-		if dur < 5 || w.Bytes < 524288 {
+		if dur < 5 || w.Bytes < 2097152 {
 			continue
 		}
 		mbps := round1(float64(w.Bytes*8) / float64(dur*1000000))
