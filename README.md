@@ -4,7 +4,7 @@ OpenWrt / ImmortalWrt 旁路由插件：接管 OpenClash 的手动策略组，�
 
 ## 现状（重要）
 
-- 仓库版 **v3.3-go**（少测、少切、手动优先，2026-12-22 改，未部署路由器）；路由器现行仍为 v3.2-go。
+- 仓库版 **v3.3.1-go**（少测、少切、手动优先 + 反重力评审 12 项修复，2026-12-23 部署路由器）。
 - **Go 源码已补进 `src/`**（`src/go.mod`、`src/main.go`、`src/ws.go`，纯标准库零外部依赖），与路由器 2026-12-19 上机运行的现行版 `v3.0-go`（下方 `bin/smartselect`）**完全对应、零源码差异**。仓库含 init 脚本 + LuCI 前端 + 脱敏配置模板，源码为唯一正本。
 - `legacy-lua/smartselect.lua` 是 Lua 时代的最后版本（v2.9 前后），仅作参考/回滚，已脱敏（硬编码密钥已移除，改从 UCI 读）。
 
@@ -109,3 +109,9 @@ go build -trimpath -ldflags="-s -w" -o ..\bin\smartselect .
 - **修 bug（smartselect-fix.patch 7 项）**：DIRECT/REJECT 不接管；当前节点接口报错本轮不切换不踢连接；<3Mbps 带宽样本至少两站达 64KB/s 才记录；日志按完整节点名匹配（“香港 1”≠“香港 10”）；ipToNode 定期清空；probeNode 标签 break；probes 默认/下限统一 6。
 - **少测少切手动优先**：watch 60 秒只盯当前节点，变差（丢包 ≥50% 或 p90 >800ms）连续 3 轮才切、一轮正常清零、接口报错不计；scan 1200 秒全组扫描存可用前 3 名备用，切换按序复测、备用全失效立即全组扫描、全超时保持不动；避让/冷却不作首选；手动状态与 lastKnownNow 落盘 `/etc/smartselect_state.json`；新增 UCI `watch_interval`/`scan_interval`/`manual_hold_min`/`list lock_groups`，LuCI v31.js 同步配置项。切换日志写清从哪个切到哪个、原因、切换前数据。
 - **验证证据**：`go vet ./...`、`go test -race ./...`（httptest 覆盖 DIRECT/接口报错/全组超时不切换、手动后更高分不切换、连续 3 轮变差切备用、差 2 轮恢复不切换、锁定组不切换、重启手动状态保留、watch 只测当前、备用失效全组扫描、p90 变差、配置解析）、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` 均通过。未部署路由器。
+
+### v3.3.1-go（2026-12-23，反重力评审修复）
+- **必修**：noteObserved 仅状态变化才写 `/etc/smartselect_state.json`（稳态 0 写盘护闪存）；同轮已扫描的组跳过 watch，防旧 allProxies 误判手动切回；状态页当前节点不在上次漏斗列表时插入首行，failover 切换后同步刷新目标行与 NowLoss/NowAvg/NowScore；`manual_hold_min>0` 且非手动/记录失效/保护期已过时允许按分优选（切完仍可继续），=0 语义不变；fastTrigger 先校验组仍在托管列表，ipToNode 日志匹配改完整边界匹配防 IP 前缀误配。
+- **边界**：provisional 低速冷却 600s→1800s（大于 scan_interval，排备用时抓得到）；watch/复测备用探针不 2 包早停（连续 4 包全超时或跑完），全组扫描保留 2 包早停；本地断网保护（watch 轮 ≥2 组同时 100% 丢包不计变差）；删死代码 `manualHoldUntil`/`ManualHoldSec`。
+- **LuCI**：卡片头展示锁定/手动优先/变差 x/3/备用前 3 名；action pill 配色适配新文案（已切换至绿、变差/观察黄、锁定/手动优先紫）；lock_groups 复用 groups 抽屉多选。
+- **验证证据**：`go vet ./...`、`go test -race ./...`（新增单测：无变化不写 state 文件、scan 切完同轮不误判手动、漏斗外当前节点插入、failover 刷新 Now*、manual_hold>0 持续优选、thorough 探针不早停、本地断网抑制、IP 边界匹配）、`node --check v31.js`、`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` 均通过后部署路由器 .4（旧版备份 `/tmp/smartselect-v32.bak`）。

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Version          = "3.3-go"
+	Version          = "3.3.1-go"
 	EMAAlpha         = 0.25
 	MaxHistWeight    = 0.30
 	FlushEvery       = 10
@@ -37,7 +37,6 @@ const (
 	DeadMinEvents    = 3
 	CooldownResetSec = 7200 // 2h
 	CooldownDedupSec = 600  // 10m
-	ManualHoldSec    = 1200 // 20m
 	SwitchHoldSec    = 360  // 6m
 	BWDecaySec       = 43200
 	BWMinMbps        = 0.5
@@ -98,6 +97,15 @@ type Config struct {
 	ManualHoldMin   int
 	Groups          []string
 	LockGroups      []string
+}
+
+func (c Config) hasGroup(group string) bool {
+	for _, g := range c.Groups {
+		if g == group {
+			return true
+		}
+	}
+	return false
 }
 
 func (c Config) isLocked(group string) bool {
@@ -270,7 +278,6 @@ type Engine struct {
 	backups         map[string][]string
 	lastScanAt      map[string]int64
 	lastWatchAt     map[string]int64
-	manualHoldUntil map[string]int64
 	switchHoldUntil map[string]int64
 	nodeErrTimes    map[string][]int64
 	slowEvents      map[string][]deadEvent
@@ -315,7 +322,6 @@ func newEngine() *Engine {
 		backups:         make(map[string][]string),
 		lastScanAt:      make(map[string]int64),
 		lastWatchAt:     make(map[string]int64),
-		manualHoldUntil: make(map[string]int64),
 		switchHoldUntil: make(map[string]int64),
 		nodeErrTimes:    make(map[string][]int64),
 		slowEvents:      make(map[string][]deadEvent),
@@ -977,7 +983,18 @@ func endpointScore(delays []int, timeouts int) (float64, bool) {
 	return round1(score), true
 }
 
+// probeNode 全组扫描用：连续 2 包超时且无成功样本即早停，省流量。
 func (e *Engine) probeNode(ctx context.Context, cfg Config, nodeName, hourKey string, provMap map[string]string) NodeStat {
+	return e.probeNodeMode(ctx, cfg, nodeName, hourKey, provMap, false)
+}
+
+// probeNodeThorough watch 盯当前节点 / 复测备用用：不 2 包早停，
+// 至少连续 4 包全超时（或完整跑完）再判，避免瞬断把丢包放大成 100% 变差。
+func (e *Engine) probeNodeThorough(ctx context.Context, cfg Config, nodeName, hourKey string, provMap map[string]string) NodeStat {
+	return e.probeNodeMode(ctx, cfg, nodeName, hourKey, provMap, true)
+}
+
+func (e *Engine) probeNodeMode(ctx context.Context, cfg Config, nodeName, hourKey string, provMap map[string]string, thorough bool) NodeStat {
 	ep1 := buildProbeEndpoint(cfg, nodeName, provMap, cfg.TestURL)
 	ep2 := buildProbeEndpoint(cfg, nodeName, provMap, getSecondaryTestURL(cfg))
 	reqTimeout := time.Duration(cfg.TimeoutMS)*time.Millisecond + 2*time.Second
@@ -1013,7 +1030,11 @@ probeLoop:
 			timeoutCnt++
 			timeoutBySrc[srcIdx]++
 			failStreak++
-			if len(delays) == 0 && failStreak >= 2 {
+			earlyStop := 2
+			if thorough {
+				earlyStop = 4
+			}
+			if len(delays) == 0 && failStreak >= earlyStop {
 				break
 			}
 		} else {
@@ -1317,7 +1338,7 @@ func (e *Engine) fetchGroup(ctx context.Context, cfg Config, groupName string, a
 }
 
 // noteObserved 记录本轮看到的当前节点；与上次已知不同即视为手动切换。
-// 返回是否刚检测到手动切换。手动状态与 lastKnownNow 立即落盘。
+// 返回是否刚检测到手动切换。仅状态真有变化时才落盘，稳态 0 写盘护闪存。
 func (e *Engine) noteObserved(groupName, current string) bool {
 	now := time.Now().Unix()
 	e.mu.Lock()
@@ -1331,7 +1352,9 @@ func (e *Engine) noteObserved(groupName, current string) bool {
 	if current != "" {
 		e.lastKnownNow[groupName] = current
 	}
-	e.saveStateLocked()
+	if changed || !has || prev != current {
+		e.saveStateLocked()
+	}
 	e.mu.Unlock()
 	if changed {
 		e.logMsg(fmt.Sprintf("[%s] 检测到手动切换至 %s，手动优先：不因分数高切走，连续 %d 轮变差才换", groupName, current, BadStreakLimit))
@@ -1421,7 +1444,7 @@ func (e *Engine) doSwitch(ctx context.Context, cfg Config, groupName, oldNode, t
 
 // attemptFailover 连续变差达阈值后才调用：按备用顺序复测，切第一个正常的；
 // 备用都不行立即全组扫描；全部超时/无可用则保持不动。
-func (e *Engine) attemptFailover(ctx context.Context, cfg Config, groupName, hourKey, current string, curStat *NodeStat, allProxies map[string]proxyInfo, provMap map[string]string) (string, string) {
+func (e *Engine) attemptFailover(ctx context.Context, cfg Config, groupName, hourKey, current string, curStat *NodeStat, allProxies map[string]proxyInfo, provMap map[string]string) (string, string, *NodeStat) {
 	reason := fmt.Sprintf("当前节点连续 %d 轮变差（丢包>=%d%% 或 p90>%dms）", BadStreakLimit, BadLossPct, BadP90MS)
 	avoidMap := loadAvoidMap()
 	e.mu.Lock()
@@ -1437,12 +1460,12 @@ func (e *Engine) attemptFailover(ctx context.Context, cfg Config, groupName, hou
 	tried := make(map[string]bool)
 	for _, cand := range filtered {
 		tried[cand] = true
-		st := e.probeNode(ctx, cfg, cand, hourKey, provMap)
+		st := e.probeNodeThorough(ctx, cfg, cand, hourKey, provMap)
 		if isUsableStat(&st) {
 			if e.doSwitch(ctx, cfg, groupName, current, cand, reason+"，备用复测正常", curStat, &st, true) {
-				return cand, "已切换至备用 " + cand
+				return cand, "已切换至备用 " + cand, &st
 			}
-			return current, "切换失败，保持当前"
+			return current, "切换失败，保持当前", nil
 		}
 		e.logMsg(fmt.Sprintf("[%s] 备用 %s 复测不正常（%s），试下一个", groupName, cand, statDetail(&st)))
 	}
@@ -1450,7 +1473,13 @@ func (e *Engine) attemptFailover(ctx context.Context, cfg Config, groupName, hou
 	scan := e.scanGroup(ctx, cfg, groupName, hourKey, allProxies, provMap, false)
 	if scan != nil && scan.Now != current {
 		// scanGroup 在 allowScoreSwitch=false 时不会自行切换，此处仅防御。
-		return scan.Now, scan.Action
+		var tgt *NodeStat
+		for i := range scan.Nodes {
+			if scan.Nodes[i].Name == scan.Now {
+				tgt = &scan.Nodes[i]
+			}
+		}
+		return scan.Now, scan.Action, tgt
 	}
 	if scan != nil {
 		byName := make(map[string]*NodeStat)
@@ -1464,9 +1493,9 @@ func (e *Engine) attemptFailover(ctx context.Context, cfg Config, groupName, hou
 			st := byName[cand]
 			if isUsableStat(st) {
 				if e.doSwitch(ctx, cfg, groupName, current, cand, reason+"，备用全失效后全组扫描选中", curStat, st, true) {
-					return cand, "已切换至 " + cand
+					return cand, "已切换至 " + cand, st
 				}
-				return current, "切换失败，保持当前"
+				return current, "切换失败，保持当前", nil
 			}
 		}
 	}
@@ -1476,12 +1505,52 @@ func (e *Engine) attemptFailover(ctx context.Context, cfg Config, groupName, hou
 	e.badStreak[groupName] = 0
 	e.mu.Unlock()
 	e.logMsg(fmt.Sprintf("[%s] %s，但无可用备用（含全组超时），保持 %s 不动 | 切换前 %s", groupName, reason, current, statDetail(curStat)))
-	return current, "连续变差但无可用备用，保持当前"
+	return current, "连续变差但无可用备用，保持当前", nil
+}
+
+// watchOpts watch 轮选项：preCur 为本轮已预探的当前节点样本（本地断网判定
+// 先探一遍时复用，避免重复测）；suppressBad 为疑似本地断网时不计变差。
+type watchOpts struct {
+	preCur      *NodeStat
+	suppressBad bool
+}
+
+// isLocalOutage watch 轮 >=2 组同时 100% 丢包，视作疑似本地断网。
+func isLocalOutage(stats []*NodeStat) bool {
+	if len(stats) < 2 {
+		return false
+	}
+	for _, st := range stats {
+		if st == nil || st.APIError || st.OK > 0 || st.Loss < 100 {
+			return false
+		}
+	}
+	return true
+}
+
+// filterWatchDue 本轮已全组扫描的组跳过 watch：scan 若已切换，旧 allProxies
+// 里的 Now 还是旧节点，紧接着 watch 会误判“用户手动切回”并白测一遍。
+func filterWatchDue(scanDue, watchDue []string) []string {
+	scanned := make(map[string]bool, len(scanDue))
+	for _, g := range scanDue {
+		scanned[g] = true
+	}
+	var out []string
+	for _, g := range watchDue {
+		if !scanned[g] {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 // evaluateGroup 平时 watch 轮：只测当前节点。少测、少切、手动优先。
 // 内核报错快速复测也走这里，同一套判断，不绕过连续变差阈值。
 func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourKey string, allProxies map[string]proxyInfo, provMap map[string]string) *GroupStat {
+	return e.evaluateGroupOpts(ctx, cfg, groupName, hourKey, allProxies, provMap, watchOpts{})
+}
+
+func (e *Engine) evaluateGroupOpts(ctx context.Context, cfg Config, groupName, hourKey string, allProxies map[string]proxyInfo, provMap map[string]string, opts watchOpts) *GroupStat {
 	ginfo, ok := e.fetchGroup(ctx, cfg, groupName, allProxies)
 	if !ok {
 		return &GroupStat{Name: groupName, Error: "无法读取分组（请确认 OpenClash 已启动且分组名存在）", Nodes: []NodeStat{}}
@@ -1512,20 +1581,30 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		return e.finishGroupStat(&GroupStat{Name: groupName, Now: current, Action: "当前指向非本组节点，只监测不切换", TotalNodes: len(validNodes), Nodes: []NodeStat{}}, cfg)
 	}
 
-	cur := e.probeNode(ctx, cfg, current, hourKey, provMap)
+	var cur NodeStat
+	if opts.preCur != nil && opts.preCur.Name == current {
+		cur = *opts.preCur
+	} else {
+		cur = e.probeNodeThorough(ctx, cfg, current, hourKey, provMap)
+	}
 	e.mu.Lock()
 	e.lastWatchAt[groupName] = time.Now().Unix()
 	e.mu.Unlock()
 
 	action := "保持当前"
 	nowNode := current
-	curStat := &cur
+	nowStat := &cur
+	var targetStat *NodeStat
 	if cur.APIError {
 		// 接口报错不计入变差，也不清零已有计数，本轮不切换、不踢连接。
 		action = "当前节点接口异常，本轮不切换"
 		e.mu.Lock()
 		delete(e.pendingSwitch, groupName)
 		e.mu.Unlock()
+	} else if isBadStat(&cur) && opts.suppressBad {
+		// 疑似本地断网：不计变差、不清零，避免断网恢复后误切。
+		action = "疑似本地断网，本轮不计变差"
+		e.logMsg(fmt.Sprintf("[%s] 当前节点 %s 丢包 %d%%，但多组同时全丢，疑似本地断网，本轮不计变差", groupName, current, cur.Loss))
 	} else if isBadStat(&cur) {
 		e.mu.Lock()
 		e.badStreak[groupName]++
@@ -1534,9 +1613,9 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		if locked {
 			action = fmt.Sprintf("锁定组只监测不切换（变差 %d/%d）", streak, BadStreakLimit)
 		} else if streak >= BadStreakLimit {
-			nowNode, action = e.attemptFailover(ctx, cfg, groupName, hourKey, current, &cur, allProxies, provMap)
-			if nowNode != current {
-				curStat = nil
+			nowNode, action, targetStat = e.attemptFailover(ctx, cfg, groupName, hourKey, current, &cur, allProxies, provMap)
+			if nowNode != current && targetStat != nil {
+				nowStat = targetStat
 			}
 		} else {
 			action = fmt.Sprintf("当前节点变差 %d/%d，继续观察", streak, BadStreakLimit)
@@ -1551,7 +1630,9 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 		}
 	}
 
-	// 状态页节点列表沿用最近一次全组扫描，只更新当前节点一行。
+	// 状态页节点列表沿用最近一次全组扫描，只更新当前节点一行；
+	// 当前节点不在上次列表（漏斗外手动选的）时把本轮样本插到首位，
+	// failover 切换后同步刷新目标行。
 	nodes := []NodeStat{cur}
 	total, alive, probed := len(validNodes), 0, 1
 	funnel := false
@@ -1559,24 +1640,41 @@ func (e *Engine) evaluateGroup(ctx context.Context, cfg Config, groupName, hourK
 	if prev := e.lastStats[groupName]; prev != nil && len(prev.Nodes) > 1 {
 		nodes = append([]NodeStat(nil), prev.Nodes...)
 		total, alive, probed, funnel = prev.TotalNodes, prev.AliveNodes, prev.ProbedNodes, prev.FunnelMode
+		foundCur := false
 		for i := range nodes {
 			if nodes[i].Name == current {
 				nodes[i] = cur
+				foundCur = true
 			}
+		}
+		if !foundCur {
+			nodes = append([]NodeStat{cur}, nodes...)
 		}
 	}
 	e.mu.Unlock()
+	if targetStat != nil && nowNode != current {
+		foundTgt := false
+		for i := range nodes {
+			if nodes[i].Name == targetStat.Name {
+				nodes[i] = *targetStat
+				foundTgt = true
+			}
+		}
+		if !foundTgt {
+			nodes = append([]NodeStat{*targetStat}, nodes...)
+		}
+	}
 
 	gs := &GroupStat{Name: groupName, Now: nowNode, Action: action, FunnelMode: funnel, TotalNodes: total, AliveNodes: alive, ProbedNodes: probed, Nodes: nodes}
-	if curStat != nil {
-		l, a, s := curStat.Loss, curStat.Avg, curStat.Score
-		gs.NowLoss, gs.NowAvg, gs.NowScore = &l, &a, &s
+	if nowStat != nil {
+		l, a, sc := nowStat.Loss, nowStat.Avg, nowStat.Score
+		gs.NowLoss, gs.NowAvg, gs.NowScore = &l, &a, &sc
 	}
 	return e.finishGroupStat(gs, cfg)
 }
 
 // scanGroup 全组扫描：更新可用前 3 名备用。默认不因分数切换；
-// 仅手动保护期（manual_hold_min>0）已过时，才允许按分差+confirm_rounds 切。
+// 仅 manual_hold_min>0 且保护期已过/非手动节点时，才允许按分差+confirm_rounds 切。
 // allowScoreSwitch=false 用于 failover 内部扫描，杜绝 urgent/confirm 绕过规则。
 func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey string, allProxies map[string]proxyInfo, provMap map[string]string, allowScoreSwitch bool) *GroupStat {
 	ginfo, ok := e.fetchGroup(ctx, cfg, groupName, allProxies)
@@ -1665,6 +1763,7 @@ func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey s
 
 	e.mu.Lock()
 	e.lastScanAt[groupName] = time.Now().Unix()
+	e.lastWatchAt[groupName] = time.Now().Unix()
 	if !allDead && !allAPIError {
 		e.backups[groupName] = e.rankBackupsLocked(results, current, avoidMap)
 	}
@@ -1674,6 +1773,12 @@ func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey s
 
 	action := "扫描完成，保持当前"
 	nowNode := current
+	// manual_hold_min=0：手动优先，绝不按分切；>0 且非手动/手动记录已失效/
+	// 保护期已过时，允许按分差+confirm 优选（切完删手动记录后仍可继续优选）。
+	manualExpired := isManual && manual.Node == current &&
+		time.Now().Unix()-manual.Since >= int64(cfg.ManualHoldMin)*60
+	allowScore := allowScoreSwitch && cfg.ManualHoldMin > 0 &&
+		(!isManual || manual.Node != current || manualExpired)
 	switch {
 	case locked:
 		action = "锁定组只监测不切换（备用已更新）"
@@ -1685,9 +1790,7 @@ func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey s
 		auditAppend(time.Now().Format("2006-01-02 15:04:05 ") + "[" + groupName + "] " + action)
 	case curStat != nil && curStat.APIError:
 		action = "当前节点接口异常，本轮不切换"
-	case allowScoreSwitch && isManual && cfg.ManualHoldMin > 0 && manual.Node == current &&
-		time.Now().Unix()-manual.Since >= int64(cfg.ManualHoldMin)*60 &&
-		bestStat != nil && curStat != nil && !isBadStat(curStat):
+	case allowScore && bestStat != nil && curStat != nil && !isBadStat(curStat):
 		// 手动保护期已过：才允许分数切换，且仍要过分差+连续确认。
 		effMargin := cfg.SwitchMargin
 		effConfirm := cfg.ConfirmRounds
@@ -1711,7 +1814,7 @@ func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey s
 			cnt := p.Count
 			e.mu.Unlock()
 			if cnt >= effConfirm {
-				reason := fmt.Sprintf("手动保护期 %d 分钟已过，连续 %d 次扫描综合分领先 %.1f 分", cfg.ManualHoldMin, cnt, bestStat.Score-curStat.Score)
+				reason := fmt.Sprintf("手动保护时长 %d 分钟已启用且保护期已过/非手动节点，连续 %d 次扫描综合分领先 %.1f 分", cfg.ManualHoldMin, cnt, bestStat.Score-curStat.Score)
 				if e.doSwitch(ctx, cfg, groupName, current, bestStat.Name, reason, curStat, bestStat, false) {
 					nowNode = bestStat.Name
 					action = "已热切换至 " + bestStat.Name
@@ -1720,7 +1823,7 @@ func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey s
 					action = "切换失败，保持当前"
 				}
 			} else {
-				action = fmt.Sprintf("手动保护期已过，观察中 (%d/%d): 候选 %s", cnt, effConfirm, bestStat.Name)
+				action = fmt.Sprintf("分数优选观察中 (%d/%d): 候选 %s", cnt, effConfirm, bestStat.Name)
 			}
 		} else {
 			e.mu.Lock()
@@ -1728,9 +1831,12 @@ func (e *Engine) scanGroup(ctx context.Context, cfg Config, groupName, hourKey s
 			e.mu.Unlock()
 		}
 	case isManual && manual.Node == current:
-		if cfg.ManualHoldMin == 0 {
+		switch {
+		case cfg.ManualHoldMin == 0:
 			action = "手动优先保持当前（直到节点失效）"
-		} else {
+		case manualExpired:
+			action = "手动保护期已过，保持当前（无更优候选）"
+		default:
 			action = "手动保护中，保持当前"
 		}
 	}
@@ -2030,7 +2136,8 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 			e.bwLastLog[node] = now
 			logsToEmit = append(logsToEmit, fmt.Sprintf("[带宽] 实时流采集 %s %.1f Mbps（综合 %.1f Mbps，窗口 %ds）", node, mbps, newMbps, winDur))
 		}
-		// 真实吞吐兜底：当前选中节点持续 <3Mbps 大流量，provisional 冷却 10 分钟。
+		// 真实吞吐兜底：当前选中节点持续 <3Mbps 大流量，provisional 冷却 30 分钟
+		// （大于 scan_interval 默认 1200s，保证下轮扫描排备用时仍在冷却）。
 		if mbps < 3 && winBytes >= 2097152 && winDur >= 8 {
 			isCurrent := false
 			for _, cur := range e.lastKnownNow {
@@ -2039,9 +2146,9 @@ func (e *Engine) processConnectionsSnapshot(msg []byte) {
 				}
 			}
 			if isCurrent && e.cooldownUntil[node] <= now {
-				e.cooldownUntil[node] = now + 600
-				e.cooldownNote[node] = "真实吞吐<3Mbps/10m"
-				logsToEmit = append(logsToEmit, fmt.Sprintf("[闭环] %s 真实吞吐 %.1fMbps 持续 %ds，provisional 冷却扣10分/10分钟", node, mbps, winDur))
+				e.cooldownUntil[node] = now + 1800
+				e.cooldownNote[node] = "真实吞吐<3Mbps/30m"
+				logsToEmit = append(logsToEmit, fmt.Sprintf("[闭环] %s 真实吞吐 %.1fMbps 持续 %ds，provisional 冷却扣10分/30分钟", node, mbps, winDur))
 			}
 		}
 	}
@@ -2108,7 +2215,7 @@ func (e *Engine) processLogEvent(msg []byte) {
 		matched := containsName(pl, curNode)
 		if !matched {
 			for ip, n := range e.ipToNode {
-				if n == curNode && strings.Contains(pl, ip) {
+				if n == curNode && containsName(pl, ip) {
 					matched = true
 					break
 				}
@@ -2332,14 +2439,11 @@ func (e *Engine) cleanupMemoryTables(cfg Config) {
 			delete(e.pendingSwitch, g)
 		}
 	}
+	stateChanged := false
 	for g := range e.lastKnownNow {
 		if !activeGroups[g] {
 			delete(e.lastKnownNow, g)
-		}
-	}
-	for g, ts := range e.manualHoldUntil {
-		if !activeGroups[g] || ts <= now {
-			delete(e.manualHoldUntil, g)
+			stateChanged = true
 		}
 	}
 	for g, ts := range e.switchHoldUntil {
@@ -2367,7 +2471,6 @@ func (e *Engine) cleanupMemoryTables(cfg Config) {
 			delete(e.lastWatchAt, g)
 		}
 	}
-	stateChanged := false
 	for g := range e.manual {
 		if !activeGroups[g] {
 			delete(e.manual, g)
@@ -2541,11 +2644,40 @@ func main() {
 				eng.scanGroup(ctx, cfg, gname, hourKey, allProxies, provMap, true)
 				eng.writeStatusSnapshot(cfg, hourKey)
 			}
+			// 本轮已扫描的组跳过 watch，防旧 allProxies 误判手动切回。
+			watchDue = filterWatchDue(scanDue, watchDue)
+			// 本地断网保护：先探各组当前节点（样本在 evaluate 里复用，不重复测），
+			// >=2 组同时 100% 丢包则本轮不计变差。
+			preStats := make(map[string]*NodeStat)
+			var watchSamples []*NodeStat
+			for _, gname := range watchDue {
+				ginfo, ok := eng.fetchGroup(ctx, cfg, gname, allProxies)
+				if !ok || ginfo.Now == "" || ginfo.Now == "DIRECT" || ginfo.Now == "REJECT" {
+					continue
+				}
+				inGroup := false
+				for _, n := range ginfo.All {
+					if n == ginfo.Now {
+						inGroup = true
+					}
+				}
+				if !inGroup {
+					continue
+				}
+				st := eng.probeNodeThorough(ctx, cfg, ginfo.Now, hourKey, provMap)
+				preStats[gname] = &st
+				watchSamples = append(watchSamples, &st)
+			}
+			outage := isLocalOutage(watchSamples) && len(watchSamples) == len(watchDue)
+			if outage {
+				eng.logMsg(fmt.Sprintf("[本地断网保护] %d 组同时 100%% 丢包，疑似本地断网，本轮 watch 不计变差", len(watchSamples)))
+			}
 			for _, gname := range watchDue {
 				if ctx.Err() != nil {
 					break
 				}
-				eng.evaluateGroup(ctx, cfg, gname, hourKey, allProxies, provMap)
+				eng.evaluateGroupOpts(ctx, cfg, gname, hourKey, allProxies, provMap,
+					watchOpts{preCur: preStats[gname], suppressBad: outage})
 				eng.writeStatusSnapshot(cfg, hourKey)
 			}
 			if len(cfg.Groups) == 0 {
@@ -2589,6 +2721,9 @@ func main() {
 					break waitLoop
 				}
 			case fastGroup := <-eng.fastTrigger:
+				if !cfg.hasGroup(fastGroup) {
+					continue
+				}
 				// 内核报错快速复测：只测当前节点，走同一套连续变差判断。
 				fProxies := eng.discoverSelectorGroups(ctx, cfg)
 				fProv := eng.buildProviderMap(ctx, cfg)

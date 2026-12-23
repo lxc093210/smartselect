@@ -95,6 +95,141 @@ function buildNodeBadges(n, compact) {
 	return badges;
 }
 
+// 抽屉式纵向折叠多选控件（桌面/移动端自适应），groups 与 lock_groups 共用。
+function attachDrawerMultiValue(opt, items) {
+	opt.renderWidget = function (section_id, option_index, cfgvalue) {
+		var selected = {};
+		L.toArray(cfgvalue != null ? cfgvalue : this.default).forEach(function (v) {
+			if (v) selected[String(v)] = true;
+		});
+
+		var allItems = items.slice();
+		var known = {};
+		allItems.forEach(function (it) { known[it.key] = true; });
+		Object.keys(selected).forEach(function (k) {
+			if (!known[k]) allItems.push({ key: k, label: k });
+		});
+
+		var isOpen = false;
+		var checkboxes = [];
+
+		var wrapper = E('div', {
+			'id': this.cbid(section_id),
+			'style': 'border:1px solid rgba(148,163,184,0.32);border-radius:10px;overflow:hidden;max-width:100%;'
+		});
+
+		var arrowEl = E('span', { 'style': 'display:inline-block;width:14px;font-size:11px;color:#64748b;flex-shrink:0;' }, '▶');
+		var countBadge = E('span', {
+			'style': 'display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(59,130,246,0.14);color:#2563eb;flex-shrink:0;'
+		}, '');
+		var previewEl = E('span', {
+			'style': 'font-size:12px;color:#64748b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;min-width:0;'
+		}, '');
+		var toggleHint = E('span', { 'style': 'font-size:12px;color:#3b82f6;font-weight:600;flex-shrink:0;margin-left:6px;' }, '展开勾选');
+
+		var drawerBody = E('div', {
+			'style': 'display:none;padding:10px;border-top:1px solid rgba(148,163,184,0.2);background:rgba(128,128,128,0.03);'
+		});
+
+		var pillGrid = E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' });
+
+		var applyStyle = function (pill, checked) {
+			pill.style.border = checked ? '1px solid #3b82f6' : '1px solid rgba(148,163,184,0.28)';
+			pill.style.background = checked ? 'rgba(59,130,246,0.12)' : 'rgba(128,128,128,0.04)';
+			pill.style.color = checked ? '#2563eb' : 'inherit';
+			pill.style.fontWeight = checked ? '600' : 'normal';
+		};
+
+		var updateHeader = function () {
+			var names = [];
+			checkboxes.forEach(function (item) {
+				if (item.cb.checked) names.push(item.key);
+			});
+			countBadge.textContent = '已选 ' + names.length + '/' + allItems.length;
+			previewEl.textContent = names.length > 0 ? names.join('、') : '未选择任何分组';
+		};
+
+		allItems.forEach(function (it) {
+			var checked = !!selected[it.key];
+			var cb = E('input', {
+				'type': 'checkbox',
+				'value': it.key,
+				'checked': checked ? 'checked' : null,
+				'style': 'margin:0;cursor:pointer;accent-color:#3b82f6;flex-shrink:0;'
+			});
+			var pill = E('label', {
+				'style': 'display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:8px 11px;border-radius:8px;cursor:pointer;user-select:none;font-size:13px;line-height:1.3;transition:all 0.15s;'
+			}, [cb, E('span', { 'style': 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, it.label)]);
+			applyStyle(pill, checked);
+			cb.addEventListener('change', function () {
+				applyStyle(pill, cb.checked);
+				updateHeader();
+			});
+			checkboxes.push({ key: it.key, cb: cb, pill: pill });
+			pillGrid.appendChild(pill);
+		});
+
+		var toolbar = E('div', {
+			'style': 'display:flex;justify-content:flex-end;gap:12px;margin-top:8px;padding-top:6px;border-top:1px dashed rgba(148,163,184,0.24);font-size:12px;'
+		}, [
+			E('a', {
+				'href': '#',
+				'style': 'color:#3b82f6;text-decoration:none;font-weight:600;',
+				'click': function (ev) {
+					ev.preventDefault();
+					checkboxes.forEach(function (item) {
+						item.cb.checked = true;
+						applyStyle(item.pill, true);
+					});
+					updateHeader();
+				}
+			}, '全选'),
+			E('a', {
+				'href': '#',
+				'style': 'color:#64748b;text-decoration:none;',
+				'click': function (ev) {
+					ev.preventDefault();
+					checkboxes.forEach(function (item) {
+						item.cb.checked = false;
+						applyStyle(item.pill, false);
+					});
+					updateHeader();
+				}
+			}, '清空')
+		]);
+
+		drawerBody.appendChild(pillGrid);
+		drawerBody.appendChild(toolbar);
+
+		var headerBar = E('div', {
+			'style': 'display:flex;align-items:center;gap:8px;padding:9px 11px;cursor:pointer;user-select:none;',
+			'click': function () {
+				isOpen = !isOpen;
+				drawerBody.style.display = isOpen ? 'block' : 'none';
+				arrowEl.textContent = isOpen ? '▼' : '▶';
+				toggleHint.textContent = isOpen ? '收起' : '展开勾选';
+			}
+		}, [arrowEl, countBadge, previewEl, toggleHint]);
+
+		updateHeader();
+		wrapper.appendChild(headerBar);
+		wrapper.appendChild(drawerBody);
+		return wrapper;
+	};
+
+	opt.formvalue = function (section_id) {
+		var container = document.getElementById(this.cbid(section_id));
+		if (!container) return [];
+		var vals = [];
+		container.querySelectorAll('input[type="checkbox"]').forEach(function (cb) {
+			if (cb.checked) vals.push(cb.value);
+		});
+		return vals;
+	};
+
+	opt.isValid = function () { return true; };
+}
+
 function buildActionPill(action, err) {
 	if (err) {
 		return E('span', {
@@ -104,12 +239,12 @@ function buildActionPill(action, err) {
 	}
 	var txt = action || '保持当前';
 	var style = 'background:rgba(100,116,139,0.12);color:#64748b;border:1px solid rgba(100,116,139,0.22);';
-	if (txt.indexOf('已热切换') !== -1) {
+	if (txt.indexOf('已切换至') !== -1 || txt.indexOf('已热切换') !== -1) {
 		style = 'background:rgba(34,197,94,0.15);color:#16a34a;border:1px solid rgba(34,197,94,0.32);';
-	} else if (txt.indexOf('观察中') !== -1) {
+	} else if (txt.indexOf('锁定') !== -1 || txt.indexOf('手动优先') !== -1 || txt.indexOf('手动保护') !== -1 || txt.indexOf('不接管') !== -1) {
+		style = 'background:rgba(168,85,247,0.15);color:#9333ea;border:1px solid rgba(168,85,247,0.35);';
+	} else if (txt.indexOf('变差') !== -1 || txt.indexOf('观察') !== -1 || txt.indexOf('本地断网') !== -1 || txt.indexOf('无可用备用') !== -1) {
 		style = 'background:rgba(245,158,11,0.16);color:#d97706;border:1px solid rgba(245,158,11,0.35);';
-	} else if (txt.indexOf('保护中') !== -1) {
-		style = 'background:rgba(99,102,241,0.15);color:#6366f1;border:1px solid rgba(99,102,241,0.32);';
 	} else if (txt.indexOf('失败') !== -1 || txt.indexOf('异常') !== -1) {
 		style = 'background:rgba(239,68,68,0.15);color:#ef4444;border:1px solid rgba(239,68,68,0.3);';
 	}
@@ -344,6 +479,26 @@ function renderStatusPanel(running, statusObj, logText) {
 		var accentColor = curNode ? scoreColor(curScore) : '#94a3b8';
 
 		var pills = [];
+		if (g.locked) {
+			pills.push(E('span', {
+				'style': 'font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;background:rgba(168,85,247,0.14);color:#9333ea;border:1px solid rgba(168,85,247,0.32);'
+			}, '锁定'));
+		}
+		if (g.manual) {
+			pills.push(E('span', {
+				'style': 'font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;background:rgba(168,85,247,0.14);color:#9333ea;border:1px solid rgba(168,85,247,0.32);'
+			}, '手动优先'));
+		}
+		if (g.bad_streak) {
+			pills.push(E('span', {
+				'style': 'font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;background:rgba(245,158,11,0.16);color:#d97706;border:1px solid rgba(245,158,11,0.35);'
+			}, '变差 ' + g.bad_streak + '/3'));
+		}
+		if (Array.isArray(g.backups) && g.backups.length > 0) {
+			pills.push(E('span', {
+				'style': 'font-size:11px;padding:1px 8px;border-radius:999px;background:rgba(14,165,233,0.12);color:#0284c7;border:1px solid rgba(14,165,233,0.28);'
+			}, '备用 ' + g.backups.join('、')));
+		}
 		if (g.funnel_mode) {
 			pills.push(E('span', {
 				'style': 'font-size:11px;padding:1px 8px;border-radius:999px;background:rgba(59,130,246,0.12);color:#2563eb;border:1px solid rgba(59,130,246,0.22);'
@@ -460,7 +615,7 @@ return view.extend({
 			? groupsObj.groups.filter(function (g) { return g.kind === 'node_group'; })
 			: [];
 
-		m = new form.Map('smartselect', '节点智选 v3.3（SmartSelect）',
+		m = new form.Map('smartselect', '节点智选 v3.3.1（SmartSelect）',
 			'少测、少切、手动优先：平时只盯各组当前节点，定期全组扫描保存备用；手动选的节点不因分数高被切走，连续 3 轮变差才切到可用备用。');
 
 		s = m.section(form.NamedSection, 'global', 'main', '智选策略配置');
@@ -481,138 +636,7 @@ return view.extend({
 			: ['洛杉矶手动', '硅谷手动', '香港手动', '东京手动', '新加坡手动', '悉尼手动'].map(function (n) { return { key: n, label: n }; });
 		groupItems.forEach(function (it) { o.value(it.key, it.label); });
 
-		// 抽屉式纵向折叠多选控件（桌面/移动端自适应）
-		o.renderWidget = function (section_id, option_index, cfgvalue) {
-			var selected = {};
-			L.toArray(cfgvalue != null ? cfgvalue : this.default).forEach(function (v) {
-				if (v) selected[String(v)] = true;
-			});
-
-			var allItems = groupItems.slice();
-			var known = {};
-			allItems.forEach(function (it) { known[it.key] = true; });
-			Object.keys(selected).forEach(function (k) {
-				if (!known[k]) allItems.push({ key: k, label: k });
-			});
-
-			var isOpen = false;
-			var checkboxes = [];
-
-			var wrapper = E('div', {
-				'id': this.cbid(section_id),
-				'style': 'border:1px solid rgba(148,163,184,0.32);border-radius:10px;overflow:hidden;max-width:100%;'
-			});
-
-			var arrowEl = E('span', { 'style': 'display:inline-block;width:14px;font-size:11px;color:#64748b;flex-shrink:0;' }, '▶');
-			var countBadge = E('span', {
-				'style': 'display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(59,130,246,0.14);color:#2563eb;flex-shrink:0;'
-			}, '');
-			var previewEl = E('span', {
-				'style': 'font-size:12px;color:#64748b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;min-width:0;'
-			}, '');
-			var toggleHint = E('span', { 'style': 'font-size:12px;color:#3b82f6;font-weight:600;flex-shrink:0;margin-left:6px;' }, '展开勾选');
-
-			var drawerBody = E('div', {
-				'style': 'display:none;padding:10px;border-top:1px solid rgba(148,163,184,0.2);background:rgba(128,128,128,0.03);'
-			});
-
-			var pillGrid = E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' });
-
-			var applyStyle = function (pill, checked) {
-				pill.style.border = checked ? '1px solid #3b82f6' : '1px solid rgba(148,163,184,0.28)';
-				pill.style.background = checked ? 'rgba(59,130,246,0.12)' : 'rgba(128,128,128,0.04)';
-				pill.style.color = checked ? '#2563eb' : 'inherit';
-				pill.style.fontWeight = checked ? '600' : 'normal';
-			};
-
-			var updateHeader = function () {
-				var names = [];
-				checkboxes.forEach(function (item) {
-					if (item.cb.checked) names.push(item.key);
-				});
-				countBadge.textContent = '已选 ' + names.length + '/' + allItems.length;
-				previewEl.textContent = names.length > 0 ? names.join('、') : '未选择任何分组';
-			};
-
-			allItems.forEach(function (it) {
-				var checked = !!selected[it.key];
-				var cb = E('input', {
-					'type': 'checkbox',
-					'value': it.key,
-					'checked': checked ? 'checked' : null,
-					'style': 'margin:0;cursor:pointer;accent-color:#3b82f6;flex-shrink:0;'
-				});
-				var pill = E('label', {
-					'style': 'display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:8px 11px;border-radius:8px;cursor:pointer;user-select:none;font-size:13px;line-height:1.3;transition:all 0.15s;'
-				}, [cb, E('span', { 'style': 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, it.label)]);
-				applyStyle(pill, checked);
-				cb.addEventListener('change', function () {
-					applyStyle(pill, cb.checked);
-					updateHeader();
-				});
-				checkboxes.push({ key: it.key, cb: cb, pill: pill });
-				pillGrid.appendChild(pill);
-			});
-
-			var toolbar = E('div', {
-				'style': 'display:flex;justify-content:flex-end;gap:12px;margin-top:8px;padding-top:6px;border-top:1px dashed rgba(148,163,184,0.24);font-size:12px;'
-			}, [
-				E('a', {
-					'href': '#',
-					'style': 'color:#3b82f6;text-decoration:none;font-weight:600;',
-					'click': function (ev) {
-						ev.preventDefault();
-						checkboxes.forEach(function (item) {
-							item.cb.checked = true;
-							applyStyle(item.pill, true);
-						});
-						updateHeader();
-					}
-				}, '全选'),
-				E('a', {
-					'href': '#',
-					'style': 'color:#64748b;text-decoration:none;',
-					'click': function (ev) {
-						ev.preventDefault();
-						checkboxes.forEach(function (item) {
-							item.cb.checked = false;
-							applyStyle(item.pill, false);
-						});
-						updateHeader();
-					}
-				}, '清空')
-			]);
-
-			drawerBody.appendChild(pillGrid);
-			drawerBody.appendChild(toolbar);
-
-			var headerBar = E('div', {
-				'style': 'display:flex;align-items:center;gap:8px;padding:9px 11px;cursor:pointer;user-select:none;',
-				'click': function () {
-					isOpen = !isOpen;
-					drawerBody.style.display = isOpen ? 'block' : 'none';
-					arrowEl.textContent = isOpen ? '▼' : '▶';
-					toggleHint.textContent = isOpen ? '收起' : '展开勾选';
-				}
-			}, [arrowEl, countBadge, previewEl, toggleHint]);
-
-			updateHeader();
-			wrapper.appendChild(headerBar);
-			wrapper.appendChild(drawerBody);
-			return wrapper;
-		};
-
-		o.formvalue = function (section_id) {
-			var container = document.getElementById(this.cbid(section_id));
-			if (!container) return [];
-			var vals = [];
-			container.querySelectorAll('input[type="checkbox"]').forEach(function (cb) {
-				if (cb.checked) vals.push(cb.value);
-			});
-			return vals;
-		};
-
-		o.isValid = function () { return true; };
+		attachDrawerMultiValue(o, groupItems);
 
 		o = s.option(form.Value, 'watch_interval', '盯当前节点间隔（秒）',
 			'平时只测各组当前节点；变差（丢包 ≥ 50% 或 p90 > 800ms）连续 3 轮才启动切换，一轮正常清零，接口报错不计变差。');
@@ -632,6 +656,7 @@ return view.extend({
 		o = s.option(form.MultiValue, 'lock_groups', '锁定组（只监测不切换）',
 			'锁定的组照常监测与更新备用，但任何情况都不自动切换。');
 		groupItems.forEach(function (it) { o.value(it.key, it.label); });
+		attachDrawerMultiValue(o, groupItems);
 
 		o = s.option(form.Value, 'probes', '每轮连续测速次数',
 			'至少 6 次，连续多包才能测出真实丢包率和抖动。');
