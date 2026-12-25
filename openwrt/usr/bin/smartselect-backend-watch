@@ -1,0 +1,78 @@
+#!/bin/sh
+# 节点智选双后端守护：探测 OpenClash / Open-Box(mihomo) 控制器，
+# 哪个活着就把 api_url/api_secret/groups 切到哪个并重启智选引擎。
+# 引擎二进制只认 api_url/api_secret/groups；canonical 配置存 backend1_*/backend2_*。
+# 组名映射：OpenClash 用「洛杉矶手动」，Open-Box 用「洛杉矶-手动」；
+# Open-Box 缺香港/三毛/良心手动组时自动跳过（groups_openbox 只列存在的组）。
+
+UCI="${UCI_CMD:-uci}"
+CURL="${CURL_CMD:-curl}"
+LOG_FILE="${SS_LOG:-/tmp/smartselect.log}"
+INTERVAL="${SS_WATCH_INTERVAL:-20}"
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') [双后端] $*" >> "$LOG_FILE" 2>/dev/null
+	logger -t smartselect-watch "$*" 2>/dev/null
+}
+
+get() { $UCI -q get "smartselect.global.$1" 2>/dev/null; }
+
+probe() { # url secret -> 0 alive
+	[ -n "$1" ] || return 1
+	out=$($CURL -s -m 3 -H "Authorization: Bearer $2" "$1/version" 2>/dev/null) || return 1
+	case "$out" in *version*) return 0 ;; *) return 1 ;; esac
+}
+
+apply_backend() { # name url secret groups_list_option
+	name="$1"; url="$2"; secret="$3"; groups_opt="$4"
+	$UCI set smartselect.global.api_url="$url"
+	$UCI set smartselect.global.api_secret="$secret"
+	$UCI -q delete smartselect.global.groups
+	for g in $(get "$groups_opt"); do
+		$UCI add_list smartselect.global.groups="$g"
+	done
+	$UCI set smartselect.global.active_backend="$name"
+	$UCI commit smartselect
+	log "切换后端 -> $name ($url)，托管组: $(get groups)"
+	if [ -z "$SS_NO_RESTART" ]; then
+		/etc/init.d/smartselect restart >/dev/null 2>&1
+	fi
+}
+
+tick() {
+	[ "$(get enabled)" = "1" ] || return 0
+	b1_url=$(get backend1_url); [ -n "$b1_url" ] || b1_url="http://192.168.1.4:9090"
+	b1_secret=$(get backend1_secret)
+	b2_url=$(get backend2_url); [ -n "$b2_url" ] || b2_url="http://127.0.0.1:9095"
+	b2_secret=$(get backend2_secret)
+	active=$(get active_backend)
+
+	alive1=0; alive2=0
+	probe "$b1_url" "$b1_secret" && alive1=1
+	probe "$b2_url" "$b2_secret" && alive2=1
+
+	# 当前后端还活着就不动（两个都活时保持现状，避免乒乓）
+	if [ "$active" = "openclash" ] && [ "$alive1" = "1" ]; then return 0; fi
+	if [ "$active" = "openbox" ] && [ "$alive2" = "1" ]; then return 0; fi
+
+	if [ "$alive2" = "1" ] && [ "$alive1" = "0" ]; then
+		apply_backend openbox "$b2_url" "$b2_secret" groups_openbox
+	elif [ "$alive1" = "1" ] && [ "$alive2" = "0" ]; then
+		apply_backend openclash "$b1_url" "$b1_secret" groups_openclash
+	elif [ "$alive1" = "1" ] && [ "$alive2" = "1" ] && [ -z "$active" ]; then
+		# 首次且两个都活：优先 OpenClash（历史默认）
+		apply_backend openclash "$b1_url" "$b1_secret" groups_openclash
+	fi
+	# 都不活：等下一轮，不动配置
+}
+
+if [ -n "$SS_WATCH_ONCE" ]; then
+	tick
+	exit 0
+fi
+
+log "双后端守护启动（探测间隔 ${INTERVAL}s，当前后端: $(get active_backend)）"
+while true; do
+	tick
+	sleep "$INTERVAL"
+done

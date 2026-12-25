@@ -684,10 +684,17 @@ return view.extend({
 		o.datatype = 'range(1,5)';
 		o.default = '2';
 
-		o = s.option(form.Value, 'api_url', 'OpenClash API 地址');
+		o = s.option(form.Value, 'backend1_url', 'OpenClash API 地址（后端1）',
+			'双后端自动探测：哪个控制器活着就接哪个，切换面板不用改配置。');
 		o.default = 'http://192.168.1.4:9090';
 
-		o = s.option(form.Value, 'api_secret', 'OpenClash API 密钥');
+		o = s.option(form.Value, 'backend1_secret', 'OpenClash API 密钥（后端1）');
+		o.password = true;
+
+		o = s.option(form.Value, 'backend2_url', 'Open-Box API 地址（后端2）');
+		o.default = 'http://127.0.0.1:9095';
+
+		o = s.option(form.Value, 'backend2_secret', 'Open-Box API 密钥（后端2）');
 		o.password = true;
 
 		o = s.option(form.Value, 'test_url', '测速 URL');

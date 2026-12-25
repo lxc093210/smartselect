@@ -10,9 +10,17 @@ start_service() {
 	config_get_bool enabled global enabled 0
 	[ "$enabled" -eq 1 ] || return 0
 
-	procd_open_instance
+	procd_open_instance main
 	procd_set_param command /usr/bin/smartselect
 	procd_set_param term_timeout 5
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# 双后端守护：探测 OpenClash/Open-Box 控制器，自动跟随切换
+	procd_open_instance backend_watch
+	procd_set_param command /usr/bin/smartselect-backend-watch
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
