@@ -615,9 +615,12 @@ return view.extend({
 		o = s.option(form.Value, 'test_url', '测速 URL');
 		o.default = 'https://cp.cloudflare.com/generate_204';
 
-		// 表单里改 enabled 同样要显式启停服务，理由见 syncServiceState
-		var origHandleSaveApply = m.handleSaveApply.bind(m);
-		m.handleSaveApply = function (ev, mode) {
+		// 表单里改 enabled 同样要显式启停服务，理由见 syncServiceState。
+		// handleSaveApply 是 LuCI view 的方法，不是 form.Map 的（m 上没有，bind 会抛 TypeError 卡住页面）
+		var viewSelf = this;
+		if (typeof viewSelf.handleSaveApply === 'function') {
+			var origHandleSaveApply = viewSelf.handleSaveApply.bind(viewSelf);
+			viewSelf.handleSaveApply = function (ev, mode) {
 			return origHandleSaveApply(ev, mode).then(function () {
 				return uci.load('smartselect');
 			}).then(function () {
@@ -625,7 +628,8 @@ return view.extend({
 			}).catch(function (err) {
 				ui.addNotification(null, E('p', '配置已保存，但服务启停同步失败：' + err.message), 'danger');
 			});
-		};
+			};
+		}
 
 		return m.render().then(function (formEl) {
 			return E('div', {}, [statusContainer, formEl]);
