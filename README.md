@@ -34,6 +34,14 @@ OpenWrt / ImmortalWrt 旁路由插件：接管 OpenClash 的手动策略组，�
 /etc/init.d/smartselect start
 ```
 
+注意文件权限：LuCI 静态 JS 必须 other 可读（644），否则 uhttpd 返回 403、页面报 NetworkError（2026-12-26 v31.js 以 640 部署实踩）。拷完统一修正并回验：
+
+```sh
+chmod 644 /www/luci-static/resources/view/smartselect/*.js
+chmod 755 /usr/bin/smartselect* /etc/init.d/smartselect
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/luci-static/resources/view/smartselect/v31.js  # 应为 200
+```
+
 ## 运行文件（不入仓库）
 
 | 路径 | 说明 |
