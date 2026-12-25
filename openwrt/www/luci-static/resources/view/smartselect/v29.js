@@ -5,6 +5,7 @@
 'require poll';
 'require rpc';
 'require ui';
+'require uci';
 
 var callServiceList = rpc.declare({
 	object: 'service',
@@ -14,6 +15,15 @@ var callServiceList = rpc.declare({
 });
 
 var openDrawers = {};
+
+// 服务未 enable 时 procd 未注册 reload trigger，uci.apply() 的通知无人接收，
+// 开关只改配置不起停进程。保存后必须显式同步 init 服务状态与 enabled 对齐。
+function syncServiceState(enabled) {
+	var on = (enabled === '1' || enabled === 1 || enabled === true);
+	return fs.exec('/etc/init.d/smartselect', [on ? 'enable' : 'disable']).then(function () {
+		return fs.exec('/etc/init.d/smartselect', [on ? 'start' : 'stop']);
+	});
+}
 
 function injectCoolStyles() {
 	if (document.getElementById('smartselect-cool-css')) return;
@@ -181,6 +191,33 @@ function renderStatusPanel(running, statusObj, logText) {
 		}
 	}, anyOpen ? '收起全部' : '展开全部');
 
+	var powerBtn = E('button', {
+		'class': 'ss-hero-btn',
+		'type': 'button',
+		'style': running
+			? 'background:rgba(34,197,94,0.22) !important;border-color:rgba(34,197,94,0.55) !important;color:#bbf7d0 !important;font-weight:700;'
+			: 'background:rgba(239,68,68,0.20) !important;border-color:rgba(239,68,68,0.55) !important;color:#fecaca !important;font-weight:700;',
+		'click': function () {
+			var next = running ? '0' : '1';
+			powerBtn.disabled = true;
+			powerBtn.textContent = '切换中...';
+			uci.load('smartselect').then(function () {
+				uci.set('smartselect', 'global', 'enabled', next);
+				return uci.save();
+			}).then(function () {
+				return uci.apply();
+			}).then(function () {
+				return syncServiceState(next);
+			}).then(function () {
+				ui.addNotification(null, E('p', next === '1' ? '节点智选已开启，守护进程启动中。' : '节点智选已关闭，节点保持当前选中不再自动切换。'), 'info');
+			}).catch(function (err) {
+				powerBtn.disabled = false;
+				powerBtn.textContent = running ? '智选开' : '智选关';
+				ui.addNotification(null, E('p', '开关切换失败：' + err.message), 'danger');
+			});
+		}
+	}, running ? '智选开' : '智选关');
+
 	var resetBtn = E('button', {
 		'class': 'ss-hero-btn',
 		'type': 'button',
@@ -207,6 +244,7 @@ function renderStatusPanel(running, statusObj, logText) {
 			E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 				E('span', { 'style': 'font-size:11px;color:#94a3b8;' },
 					statusObj && statusObj.updated_at ? ('更新于 ' + statusObj.updated_at) : '等待首轮测速...'),
+				powerBtn,
 				toggleAllBtn,
 				resetBtn
 			])
@@ -576,6 +614,18 @@ return view.extend({
 
 		o = s.option(form.Value, 'test_url', '测速 URL');
 		o.default = 'https://cp.cloudflare.com/generate_204';
+
+		// 表单里改 enabled 同样要显式启停服务，理由见 syncServiceState
+		var origHandleSaveApply = m.handleSaveApply.bind(m);
+		m.handleSaveApply = function (ev, mode) {
+			return origHandleSaveApply(ev, mode).then(function () {
+				return uci.load('smartselect');
+			}).then(function () {
+				return syncServiceState(uci.get('smartselect', 'global', 'enabled'));
+			}).catch(function (err) {
+				ui.addNotification(null, E('p', '配置已保存，但服务启停同步失败：' + err.message), 'danger');
+			});
+		};
 
 		return m.render().then(function (formEl) {
 			return E('div', {}, [statusContainer, formEl]);
