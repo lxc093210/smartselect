@@ -28,3 +28,9 @@ config main 'global'
 	list groups_openbox '洛杉矶-手动'
 	list groups_openbox '硅谷-手动'
 	list groups_openbox '日本-手动'
+	list groups_openbox '香港手动'
+	# 手动组自动识别：守护每轮扫 /proxies，Selector+含手动+成员>=2 自动托管，
+	# 上面 groups_* 写死映射只作识别失败兜底。默认黑名单排除总组
+	# （节点选择/漏网之鱼/GLOBAL/所有-手动/自建-手动等），此处可追加：
+	# list groups_blacklist '某手动组'
+	# 学习数据按后端隔离存 /etc/smartselect-state/<backend>/，init 启动时交换。

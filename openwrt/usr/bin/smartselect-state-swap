@@ -1,0 +1,75 @@
+#!/bin/sh
+# 节点智选学习数据按后端隔离：引擎状态文件路径写死
+# （/etc|/tmp/smartselect_history.json、smartselect_bw.json、/etc/smartselect_state.json），
+# 且 Go 源码不在仓库，无法改路径。隔离办法：init 启动引擎前按 active_backend
+# 把 canonical 文件与 /etc/smartselect-state/<backend>/ 下的存档互换，
+# 选路只读当前后端数据，切换不串、历史不丢。
+# 用法：smartselect-state-swap <openclash|openbox>
+# marker 文件记录 canonical 当前属于哪个后端；同后端重复调用无操作。
+
+ACTIVE="$1"
+BASE="${SS_STATE_BASE:-/etc/smartselect-state}"
+ETC_DIR="${SS_ETC_DIR:-/etc}"
+TMP_DIR="${SS_TMP_DIR:-/tmp}"
+LOG_FILE="${SS_LOG:-/tmp/smartselect.log}"
+MARKER="$BASE/current-backend"
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') [状态隔离] $*" >> "$LOG_FILE" 2>/dev/null
+	logger -t smartselect-state "$*" 2>/dev/null
+}
+
+case "$ACTIVE" in
+	openclash|openbox) ;;
+	*) log "未知后端 '$ACTIVE'，跳过状态隔离"; exit 0 ;;
+esac
+
+mkdir -p "$BASE/openclash" "$BASE/openbox" 2>/dev/null
+CUR=""
+[ -f "$MARKER" ] && CUR=$(cat "$MARKER" 2>/dev/null)
+[ "$CUR" = "$ACTIVE" ] && exit 0
+
+# canonical 当前归属：marker 有值用 marker；无 marker 是隔离上线前的旧数据，
+# 长期在 OpenClash 下积累，归 OpenClash 存档（Open-Box 从干净数据新起，
+# 不把 OpenClash 历史串过去）。
+OWNER="$CUR"
+case "$OWNER" in
+	openclash|openbox) ;;
+	*) OWNER="openclash" ;;
+esac
+
+if [ "$OWNER" != "$ACTIVE" ]; then
+	# 1) 把 canonical 存回 OWNER 存档（/tmp 副本更新更频，优先取 /tmp）
+	for f in history bw; do
+		if [ -f "$TMP_DIR/smartselect_$f.json" ]; then
+			cp "$TMP_DIR/smartselect_$f.json" "$BASE/$OWNER/$f.json"
+		elif [ -f "$ETC_DIR/smartselect_$f.json" ]; then
+			cp "$ETC_DIR/smartselect_$f.json" "$BASE/$OWNER/$f.json"
+		fi
+	done
+	[ -f "$ETC_DIR/smartselect_state.json" ] && \
+		cp "$ETC_DIR/smartselect_state.json" "$BASE/$OWNER/state.json"
+
+	# 2) 把 ACTIVE 存档恢复为 canonical；无存档则删 canonical 让引擎新起
+	for f in history bw; do
+		if [ -f "$BASE/$ACTIVE/$f.json" ]; then
+			cp "$BASE/$ACTIVE/$f.json" "$ETC_DIR/smartselect_$f.json"
+			cp "$BASE/$ACTIVE/$f.json" "$TMP_DIR/smartselect_$f.json"
+		else
+			rm -f "$ETC_DIR/smartselect_$f.json" "$TMP_DIR/smartselect_$f.json"
+		fi
+	done
+	if [ -f "$BASE/$ACTIVE/state.json" ]; then
+		cp "$BASE/$ACTIVE/state.json" "$ETC_DIR/smartselect_state.json"
+	else
+		rm -f "$ETC_DIR/smartselect_state.json"
+	fi
+	# 运行时状态清掉，避免 LuCI 显示上一个后端的组
+	rm -f "$TMP_DIR/smartselect_status.json" "$TMP_DIR/smartselect_groups.json"
+	log "学习数据切换：$OWNER -> $ACTIVE（$OWNER 存档已保存，$ACTIVE 数据已恢复）"
+else
+	log "学习数据归属确认：$ACTIVE（旧数据归 $OWNER，无需交换）"
+fi
+
+echo "$ACTIVE" > "$MARKER"
+exit 0

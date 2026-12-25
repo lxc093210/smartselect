@@ -641,7 +641,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.MultiValue, 'groups', '节点组选择（已自动识别 ' + discovered.length + ' 个）',
-			'点击抽屉展开勾选需要托管的纯节点手动分组（已自动过滤业务策略组），超过 10 个节点的大机场组会自动启用并发海选提速。');
+			'点击抽屉展开勾选需要托管的纯节点手动分组（已自动过滤业务策略组），超过 10 个节点的大机场组会自动启用并发海选提速。守护会按自动识别结果同步此列表，新建手动组无需在此勾选；不想托管的组加到下方黑名单。');
 		var groupItems = discovered.length > 0
 			? discovered.map(function (g) { return { key: g.name, label: g.name + '（' + g.leaf_count + ' 节点）' }; })
 			: ['洛杉矶手动', '硅谷手动', '香港手动', '东京手动', '新加坡手动', '悉尼手动'].map(function (n) { return { key: n, label: n }; });
@@ -696,6 +696,9 @@ return view.extend({
 
 		o = s.option(form.Value, 'backend2_secret', 'Open-Box API 密钥（后端2）');
 		o.password = true;
+
+		o = s.option(form.DynamicList, 'groups_blacklist', '自动识别黑名单（追加）',
+			'守护每轮自动识别手动组托管（Selector+名称含手动+成员≥2），新建手动组自动纳入。默认已排除节点选择/漏网之鱼/所有-手动/自建-手动等总组，这里可再追加不想托管的组名。学习数据按 OpenClash/Open-Box 后端隔离存放，切换不串。');
 
 		o = s.option(form.Value, 'test_url', '测速 URL');
 		o.default = 'https://cp.cloudflare.com/generate_204';

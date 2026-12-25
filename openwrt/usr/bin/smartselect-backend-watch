@@ -2,13 +2,23 @@
 # 节点智选双后端守护：探测 OpenClash / Open-Box(mihomo) 控制器，
 # 哪个活着就把 api_url/api_secret/groups 切到哪个并重启智选引擎。
 # 引擎二进制只认 api_url/api_secret/groups；canonical 配置存 backend1_*/backend2_*。
-# 组名映射：OpenClash 用「洛杉矶手动」，Open-Box 用「洛杉矶-手动」；
-# Open-Box 缺香港/三毛/良心手动组时自动跳过（groups_openbox 只列存在的组）。
+#
+# 手动组自动识别（2026-12-26）：每轮扫当前后端 /proxies，
+# Selector + 名称含「手动」+ 成员>=2 自动托管，新组纳入、消失移除，
+# 不用再改写死映射。默认黑名单排除总组（所有-手动/自建-手动等），
+# UCI groups_blacklist 可追加。识别失败（拉取/解析出错）时：
+# 切后端走写死映射 groups_openclash/groups_openbox 兜底，
+# 同后端保持现状不动（防面板重载瞬间空组乒乓重启）。
+# 同后端组变化需连续两轮一致才应用，同样防重载抖动。
 
 UCI="${UCI_CMD:-uci}"
 CURL="${CURL_CMD:-curl}"
+LUA="${LUA_CMD:-lua}"
+DISCOVER_LUA="${SS_DISCOVER_LUA:-/usr/bin/smartselect-discover.lua}"
 LOG_FILE="${SS_LOG:-/tmp/smartselect.log}"
 INTERVAL="${SS_WATCH_INTERVAL:-20}"
+CANDIDATE_FILE="${SS_CANDIDATE_FILE:-/tmp/smartselect-watch-candidate}"
+DEFAULT_BLACKLIST="节点选择 漏网之鱼 GLOBAL 所有-手动 自建-手动 所有手动 自建手动"
 
 log() {
 	echo "$(date '+%Y-%m-%d %H:%M:%S') [双后端] $*" >> "$LOG_FILE" 2>/dev/null
@@ -23,20 +33,57 @@ probe() { # url secret -> 0 alive
 	case "$out" in *version*) return 0 ;; *) return 1 ;; esac
 }
 
-apply_backend() { # name url secret groups_list_option
-	name="$1"; url="$2"; secret="$3"; groups_opt="$4"
-	$UCI set smartselect.global.api_url="$url"
-	$UCI set smartselect.global.api_secret="$secret"
+normalize() { # 空格分隔组名 -> 排序去重后的空格分隔
+	printf '%s' "$1" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+discover_groups() { # url secret -> stdout 每行一组；失败 rc!=0
+	blacklist="$DEFAULT_BLACKLIST $(get groups_blacklist)"
+	$CURL -s -m 5 -H "Authorization: Bearer $2" "$1/proxies" 2>/dev/null | \
+		SS_BLACKLIST="$blacklist" $LUA "$DISCOVER_LUA" 2>/dev/null
+}
+
+# 切后端时定组：识别成功且非空用识别结果，否则写死映射兜底
+resolve_groups() { # backend_name url secret
+	found=$(discover_groups "$2" "$3")
+	if [ $? -eq 0 ] && [ -n "$found" ]; then
+		normalize "$(echo "$found" | tr '\n' ' ')"
+	else
+		log "自动识别手动组失败/为空，后端 $1 用写死映射兜底"
+		normalize "$(get "groups_$1")"
+	fi
+}
+
+set_groups() { # 空格分隔组名
 	$UCI -q delete smartselect.global.groups
-	for g in $(get "$groups_opt"); do
+	for g in $1; do
 		$UCI add_list smartselect.global.groups="$g"
 	done
-	$UCI set smartselect.global.active_backend="$name"
-	$UCI commit smartselect
-	log "切换后端 -> $name ($url)，托管组: $(get groups)"
+}
+
+restart_engine() {
 	if [ -z "$SS_NO_RESTART" ]; then
 		/etc/init.d/smartselect restart >/dev/null 2>&1
 	fi
+}
+
+apply_backend() { # name url secret groups
+	$UCI set smartselect.global.api_url="$2"
+	$UCI set smartselect.global.api_secret="$3"
+	set_groups "$4"
+	$UCI set smartselect.global.active_backend="$1"
+	$UCI commit smartselect
+	rm -f "$CANDIDATE_FILE"
+	log "切换后端 -> $1 ($2)，托管组: $4"
+	restart_engine
+}
+
+apply_groups() { # backend_name groups
+	set_groups "$2"
+	$UCI commit smartselect
+	rm -f "$CANDIDATE_FILE"
+	log "后端 $1 手动组自动识别更新，托管组: $2"
+	restart_engine
 }
 
 tick() {
@@ -46,24 +93,58 @@ tick() {
 	b2_url=$(get backend2_url); [ -n "$b2_url" ] || b2_url="http://127.0.0.1:9095"
 	b2_secret=$(get backend2_secret)
 	active=$(get active_backend)
+	case "$active" in openclash|openbox) ;; *) active="" ;; esac
 
 	alive1=0; alive2=0
 	probe "$b1_url" "$b1_secret" && alive1=1
 	probe "$b2_url" "$b2_secret" && alive2=1
 
-	# 当前后端还活着就不动（两个都活时保持现状，避免乒乓）
-	if [ "$active" = "openclash" ] && [ "$alive1" = "1" ]; then return 0; fi
-	if [ "$active" = "openbox" ] && [ "$alive2" = "1" ]; then return 0; fi
-
-	if [ "$alive2" = "1" ] && [ "$alive1" = "0" ]; then
-		apply_backend openbox "$b2_url" "$b2_secret" groups_openbox
+	# 当前后端还活着就不切（两个都活时保持现状，避免乒乓）
+	target=""
+	if [ "$active" = "openclash" ] && [ "$alive1" = "1" ]; then
+		target="openclash"
+	elif [ "$active" = "openbox" ] && [ "$alive2" = "1" ]; then
+		target="openbox"
+	elif [ "$alive2" = "1" ] && [ "$alive1" = "0" ]; then
+		target="openbox"
 	elif [ "$alive1" = "1" ] && [ "$alive2" = "0" ]; then
-		apply_backend openclash "$b1_url" "$b1_secret" groups_openclash
-	elif [ "$alive1" = "1" ] && [ "$alive2" = "1" ] && [ -z "$active" ]; then
+		target="openclash"
+	elif [ "$alive1" = "1" ] && [ "$alive2" = "1" ]; then
 		# 首次且两个都活：优先 OpenClash（历史默认）
-		apply_backend openclash "$b1_url" "$b1_secret" groups_openclash
+		target="openclash"
 	fi
-	# 都不活：等下一轮，不动配置
+	[ -n "$target" ] || return 0 # 都不活：等下一轮，不动配置
+
+	if [ "$target" = "openclash" ]; then
+		t_url="$b1_url"; t_secret="$b1_secret"
+	else
+		t_url="$b2_url"; t_secret="$b2_secret"
+	fi
+
+	if [ "$target" != "$active" ]; then
+		apply_backend "$target" "$t_url" "$t_secret" \
+			"$(resolve_groups "$target" "$t_url" "$t_secret")"
+		return 0
+	fi
+
+	# 同后端：自动识别手动组变化（新组纳入/消失移除）
+	found=$(discover_groups "$t_url" "$t_secret")
+	if [ $? -ne 0 ] || [ -z "$found" ]; then
+		return 0 # 识别失败/为空保持现状，防面板重载抖动
+	fi
+	want=$(normalize "$(echo "$found" | tr '\n' ' ')")
+	have=$(normalize "$(get groups)")
+	if [ "$want" = "$have" ]; then
+		rm -f "$CANDIDATE_FILE"
+		return 0
+	fi
+	# 连续两轮一致才应用
+	if [ -f "$CANDIDATE_FILE" ] && [ "$(cat "$CANDIDATE_FILE" 2>/dev/null)" = "$want" ]; then
+		apply_groups "$target" "$want"
+	else
+		echo "$want" > "$CANDIDATE_FILE"
+		log "后端 $target 手动组变化待确认: [$have] -> [$want]"
+	fi
 }
 
 if [ -n "$SS_WATCH_ONCE" ]; then
@@ -71,7 +152,7 @@ if [ -n "$SS_WATCH_ONCE" ]; then
 	exit 0
 fi
 
-log "双后端守护启动（探测间隔 ${INTERVAL}s，当前后端: $(get active_backend)）"
+log "双后端守护启动（探测间隔 ${INTERVAL}s，当前后端: $(get active_backend)，手动组自动识别开）"
 while true; do
 	tick
 	sleep "$INTERVAL"

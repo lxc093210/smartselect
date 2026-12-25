@@ -61,3 +61,18 @@ OpenWrt / ImmortalWrt 旁路由插件：接管 OpenClash 的手动策略组，�
 组名映射 `groups_openclash`（洛杉矶手动等 6 组）/ `groups_openbox`
 （洛杉矶-手动/硅谷-手动/日本-手动，缺组跳过）。两个都活时保持当前后端防乒乓。
 模拟测试：`sh tests/test-backend-watch.sh`。注：Go 引擎源码不在本仓库，双后端以守护脚本实现，未改选路逻辑。
+
+## 手动组自动识别 + 学习数据后端隔离（2026-12-26）
+
+- 自动识别：守护每轮扫当前后端 `/proxies`（`smartselect-discover.lua` 解析），
+  Selector + 名称含「手动」+ 成员≥2 自动托管；新建手动组自动纳入、消失自动移除，
+  变化连续两轮一致才应用防面板重载乒乓。默认黑名单排除总组
+  （节点选择/漏网之鱼/GLOBAL/所有-手动/自建-手动等），UCI `groups_blacklist`
+  可追加（LuCI 有字段）。识别失败：切后端用 `groups_openclash/groups_openbox`
+  写死映射兜底，同后端保持现状。
+- 数据隔离：引擎状态路径写死且无源码，init 启动前跑 `smartselect-state-swap`
+  按 `active_backend` 交换 canonical 文件
+  （history/bw/state）与 `/etc/smartselect-state/<backend>/` 存档；
+  选路只用当前后端数据，切换不串、历史不丢。隔离上线前的旧数据归 OpenClash，
+  Open-Box 从干净数据新起。
+- 模拟测试：`sh tests/test-backend-watch.sh`、`sh tests/test-state-swap.sh`。
