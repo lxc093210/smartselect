@@ -20,9 +20,30 @@ var openDrawers = {};
 // 开关只改配置不起停进程。保存后必须显式同步 init 服务状态与 enabled 对齐。
 function syncServiceState(enabled) {
 	var on = (enabled === '1' || enabled === 1 || enabled === true);
-	return fs.exec('/etc/init.d/smartselect', [on ? 'enable' : 'disable']).then(function () {
-		return fs.exec('/etc/init.d/smartselect', [on ? 'start' : 'stop']);
+	function execChecked(args) {
+		return fs.exec('/etc/init.d/smartselect', args).then(function (res) {
+			if (res && typeof res.code === 'number' && res.code !== 0)
+				throw new Error('init ' + args[0] + ' 退出码 ' + res.code + (res.stderr ? '：' + res.stderr : ''));
+			return res;
+		});
+	}
+	return execChecked([on ? 'enable' : 'disable']).then(function () {
+		return execChecked([on ? 'start' : 'stop']);
 	});
+}
+
+// 开关防重复点击：poll 每 8 秒重绘状态区会丢掉按钮 disabled，
+// 若不设全局守卫，切换途中再点一次会把刚关的又打开（2026-12-26 实踩）。
+var powerToggling = false;
+
+// 顶部开关改了 UCI 后，同步表单里 enabled 复选框，避免之后保存表单把旧值写回 resurrect。
+function syncFormEnabledCheckbox(on) {
+	var boxes = document.querySelectorAll('input[type="checkbox"]');
+	for (var i = 0; i < boxes.length; i++) {
+		var id = boxes[i].id || '';
+		if (id.indexOf('smartselect') >= 0 && id.indexOf('enabled') >= 0 && id.indexOf('learning') < 0)
+			boxes[i].checked = !!on;
+	}
 }
 
 function injectCoolStyles() {
@@ -198,10 +219,16 @@ function renderStatusPanel(running, statusObj, logText) {
 			? 'background:rgba(34,197,94,0.22) !important;border-color:rgba(34,197,94,0.55) !important;color:#bbf7d0 !important;font-weight:700;'
 			: 'background:rgba(239,68,68,0.20) !important;border-color:rgba(239,68,68,0.55) !important;color:#fecaca !important;font-weight:700;',
 		'click': function () {
-			var next = running ? '0' : '1';
+			if (powerToggling) return;
+			powerToggling = true;
 			powerBtn.disabled = true;
 			powerBtn.textContent = '切换中...';
+			var next = null;
+			// 以点击瞬间的 UCI enabled 为准，不用渲染时闭包的 running（poll 重绘/进程启停延迟都会让它过期）
+			uci.unload('smartselect');
 			uci.load('smartselect').then(function () {
+				var cur = uci.get('smartselect', 'global', 'enabled');
+				next = (cur === '1' || cur === 1 || cur === true) ? '0' : '1';
 				uci.set('smartselect', 'global', 'enabled', next);
 				return uci.save();
 			}).then(function () {
@@ -209,14 +236,17 @@ function renderStatusPanel(running, statusObj, logText) {
 			}).then(function () {
 				return syncServiceState(next);
 			}).then(function () {
+				syncFormEnabledCheckbox(next === '1');
+				powerBtn.textContent = next === '1' ? '智选开 · 点击关闭' : '智选关 · 点击开启';
 				ui.addNotification(null, E('p', next === '1' ? '节点智选已开启，守护进程启动中。' : '节点智选已关闭，节点保持当前选中不再自动切换。'), 'info');
 			}).catch(function (err) {
-				powerBtn.disabled = false;
-				powerBtn.textContent = running ? '智选开' : '智选关';
 				ui.addNotification(null, E('p', '开关切换失败：' + err.message), 'danger');
+			}).then(function () {
+				// 延迟解锁，等 poll 重绘拿到新状态，避免连点把开关又切回去
+				window.setTimeout(function () { powerToggling = false; }, 3000);
 			});
 		}
-	}, running ? '智选开' : '智选关');
+	}, powerToggling ? '切换中...' : (running ? '智选开 · 点击关闭' : '智选关 · 点击开启'));
 
 	var resetBtn = E('button', {
 		'class': 'ss-hero-btn',
@@ -622,6 +652,7 @@ return view.extend({
 			var origHandleSaveApply = viewSelf.handleSaveApply.bind(viewSelf);
 			viewSelf.handleSaveApply = function (ev, mode) {
 			return origHandleSaveApply(ev, mode).then(function () {
+				uci.unload('smartselect');
 				return uci.load('smartselect');
 			}).then(function () {
 				return syncServiceState(uci.get('smartselect', 'global', 'enabled'));
