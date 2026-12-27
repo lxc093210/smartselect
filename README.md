@@ -39,7 +39,7 @@ OpenWrt / ImmortalWrt 旁路由插件：接管 OpenClash 的手动策略组，�
 ```sh
 chmod 644 /www/luci-static/resources/view/smartselect/*.js
 chmod 755 /usr/bin/smartselect* /etc/init.d/smartselect
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/luci-static/resources/view/smartselect/v31.js  # 应为 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/luci-static/resources/view/smartselect/v32.js  # 应为 200
 ```
 
 ## 运行文件（不入仓库）
@@ -78,10 +78,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/luci-static/resources/
   （节点选择/漏网之鱼/GLOBAL/所有-手动/自建-手动等），UCI `groups_blacklist`
   可追加（LuCI 有字段）。识别失败：切后端用 `groups_openclash/groups_openbox`
   写死映射兜底（兜底同样过黑名单），同后端保持现状。
-- 节点组选择与黑名单同步（2026-12-27 修「去掉的组被加回」）：LuCI「节点组选择」
-  取消勾选保存时，未勾选组自动并入 `groups_blacklist`、勾选组自动移出，
-  守护识别即排除，去掉的组不会再被自动加回，勾回即恢复托管。
-  只改 `groups` 不记黑名单仍会被守护覆盖，手动改 UCI 时注意。
+- 节点组选择与黑名单同步（2026-12-27 修「去掉的组被加回」，v32 定版）：LuCI
+  「节点组选择」取消勾选保存时，未勾选组自动并入 `groups_blacklist`、勾选组
+  自动移出，守护识别即排除，去掉的组不会再被自动加回，勾回即恢复托管。
+  只改 `groups` 不记黑名单仍会被守护覆盖，手动改 UCI 时注意。v32 三处关键：
+  ①黑名单同步挂在 `groups.write` + `forcewrite` 上（挂黑名单字段 write 会被
+  表单旧值覆盖、保存不生效）；②JS 改名 v32.js 破浏览器缓存（菜单 json 同步
+  指向 smartselect/v32）；③黑名单里的组补回选择列表显示，否则去掉的组在页面上
+  消失、勾不回来。
 - 数据隔离：引擎状态路径写死且无源码，init 启动前跑 `smartselect-state-swap`
   按 `active_backend` 交换 canonical 文件
   （history/bw/state）与 `/etc/smartselect-state/<backend>/` 存档；
