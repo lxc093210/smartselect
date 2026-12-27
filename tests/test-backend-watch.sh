@@ -150,4 +150,23 @@ echo "groups_blacklist=香港手动" >> "$STATE"
 ALIVE1=0 ALIVE2=1 sh "$W"; ALIVE1=0 ALIVE2=1 sh "$W"
 ! groups_line | grep -q '香港手动'
 echo "PASS9 UCI blacklist addition honored"
+# 10: 用户在 LuCI 去掉一个组（groups 已删 + 黑名单已记，UI 保存同步）-> 守护不得加回
+seed openclash "洛杉矶手动 硅谷手动 香港手动 日本手动 三毛手动"
+echo "groups_blacklist=良心手动" >> "$STATE"
+ALIVE1=1 ALIVE2=0 sh "$W"; ALIVE1=1 ALIVE2=0 sh "$W"; ALIVE1=1 ALIVE2=0 sh "$W"
+! groups_line | grep -q '良心手动'; groups_line | grep -q '洛杉矶手动'
+[ ! -f "$TMP/candidate" ]
+echo "PASS10 user-removed group not re-added by auto-discover"
+# 11: 用户勾回（黑名单移除）-> 守护重新纳入
+seed openclash "洛杉矶手动 硅谷手动 香港手动 日本手动 三毛手动"
+ALIVE1=1 ALIVE2=0 sh "$W"; ALIVE1=1 ALIVE2=0 sh "$W"
+groups_line | grep -q '良心手动'
+echo "PASS11 re-checked group re-added after blacklist removal"
+# 12: 切后端识别失败走兜底映射时同样尊重黑名单
+seed openclash "洛杉矶手动"
+echo "groups_blacklist=香港手动" >> "$STATE"
+PROXIES2="$TMP/proxies-bad.json" ALIVE1=0 ALIVE2=1 sh "$W"
+grep -q '^active_backend=openbox' "$STATE"
+groups_line | grep -q '洛杉矶-手动'; ! groups_line | grep -q '香港手动'
+echo "PASS12 fallback static map honors blacklist"
 echo ALL_PASS

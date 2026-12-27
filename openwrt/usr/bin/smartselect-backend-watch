@@ -43,14 +43,25 @@ discover_groups() { # url secret -> stdout 每行一组；失败 rc!=0
 		SS_BLACKLIST="$blacklist" $LUA "$DISCOVER_LUA" 2>/dev/null
 }
 
+filter_blacklist() { # 空格分隔组名 -> 去掉默认黑名单+UCI 黑名单后的组名
+	blacklist=" $DEFAULT_BLACKLIST $(get groups_blacklist) "
+	for g in $1; do
+		case "$blacklist" in
+			*" $g "*) ;;
+			*) printf '%s ' "$g" ;;
+		esac
+	done
+}
+
 # 切后端时定组：识别成功且非空用识别结果，否则写死映射兜底
+# 兜底同样要过黑名单，否则用户去掉的组会在识别失败时被加回
 resolve_groups() { # backend_name url secret
 	found=$(discover_groups "$2" "$3")
 	if [ $? -eq 0 ] && [ -n "$found" ]; then
 		normalize "$(echo "$found" | tr '\n' ' ')"
 	else
 		log "自动识别手动组失败/为空，后端 $1 用写死映射兜底"
-		normalize "$(get "groups_$1")"
+		normalize "$(filter_blacklist "$(get "groups_$1")")"
 	fi
 }
 

@@ -671,13 +671,14 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.MultiValue, 'groups', '节点组选择（已自动识别 ' + discovered.length + ' 个）',
-			'点击抽屉展开勾选需要托管的纯节点手动分组（已自动过滤业务策略组），超过 10 个节点的大机场组会自动启用并发海选提速。守护会按自动识别结果同步此列表，新建手动组无需在此勾选；不想托管的组加到下方黑名单。');
+			'点击抽屉展开勾选需要托管的纯节点手动分组（已自动过滤业务策略组），超过 10 个节点的大机场组会自动启用并发海选提速。新建手动组会自动纳入；取消勾选即不再托管（自动记入下方黑名单，守护不会再加回），勾回即恢复托管。');
 		var groupItems = discovered.length > 0
 			? discovered.map(function (g) { return { key: g.name, label: g.name + '（' + g.leaf_count + ' 节点）' }; })
 			: ['洛杉矶手动', '硅谷手动', '香港手动', '东京手动', '新加坡手动', '悉尼手动'].map(function (n) { return { key: n, label: n }; });
 		groupItems.forEach(function (it) { o.value(it.key, it.label); });
 
 		attachDrawerMultiValue(o, groupItems);
+		var groupsOpt = o;
 
 		o = s.option(form.Value, 'watch_interval', '盯当前节点间隔（秒）',
 			'平时只测各组当前节点；变差（丢包 ≥ 50% 或 p90 > 800ms）连续 3 轮才启动切换，一轮正常清零，接口报错不计变差。');
@@ -728,7 +729,46 @@ return view.extend({
 		o.password = true;
 
 		o = s.option(form.DynamicList, 'groups_blacklist', '自动识别黑名单（追加）',
-			'守护每轮自动识别手动组托管（Selector+名称含手动+成员≥2），新建手动组自动纳入。默认已排除节点选择/漏网之鱼/所有-手动/自建-手动等总组，这里可再追加不想托管的组名。学习数据按 OpenClash/Open-Box 后端隔离存放，切换不串。');
+			'守护每轮自动识别手动组托管（Selector+名称含手动+成员≥2），新建手动组自动纳入。默认已排除节点选择/漏网之鱼/所有-手动/自建-手动等总组。上面「节点组选择」取消勾选的组会自动记到这里，不用手填；这里也可再追加列表外不想托管的组名。学习数据按 OpenClash/Open-Box 后端隔离存放，切换不串。');
+
+		// 节点组选择与黑名单同步（2026-12-27 修「去掉的组被守护加回」）：
+		// 守护每轮按自动识别结果覆盖 groups，只改 groups 取消勾选会在约 40 秒后被加回。
+		// 保存时把未勾选的组并入 groups_blacklist、勾选的从黑名单移除，守护识别时即排除。
+		// 黑名单字段在表单里排在 groups 之后，它的 write 最后执行，在此合并才不会被旧值覆盖；
+		// 手填的列表外组名保留，手填了已勾选组则以勾选为准移除。
+		var syncBlacklistWithGroups = function (section_id, typedValue) {
+			var container = document.getElementById(groupsOpt.cbid(section_id));
+			var allKeys = [];
+			var checked = {};
+			if (container) {
+				container.querySelectorAll('input[type="checkbox"]').forEach(function (cb) {
+					allKeys.push(cb.value);
+					if (cb.checked) checked[cb.value] = true;
+				});
+			}
+			if (allKeys.length === 0)
+				groupItems.forEach(function (it) { allKeys.push(it.key); });
+			var merged = [];
+			L.toArray(typedValue).forEach(function (v) {
+				var k = String(v);
+				if (k && allKeys.indexOf(k) < 0 && merged.indexOf(k) < 0)
+					merged.push(k);
+			});
+			allKeys.forEach(function (k) {
+				if (!checked[k] && merged.indexOf(k) < 0)
+					merged.push(k);
+			});
+			if (merged.length > 0)
+				uci.set('smartselect', section_id, 'groups_blacklist', merged);
+			else
+				uci.unset('smartselect', section_id, 'groups_blacklist');
+		};
+		o.write = function (section_id, formvalue) {
+			syncBlacklistWithGroups(section_id, formvalue);
+		};
+		o.remove = function (section_id) {
+			syncBlacklistWithGroups(section_id, []);
+		};
 
 		o = s.option(form.Value, 'test_url', '测速 URL');
 		o.default = 'https://cp.cloudflare.com/generate_204';
